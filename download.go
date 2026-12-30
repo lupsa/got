@@ -51,6 +51,12 @@ type (
 
 	// Download holds downloadable file config and infos.
 	Download struct {
+		// These come first because atomic needs them aligned on 32-bit systems.
+		size         uint64
+		speed        uint64 // in bytes per second
+		decrypted    uint64
+		decryptSpeed uint64
+
 		Client *http.Client
 
 		Concurrency uint
@@ -69,7 +75,7 @@ type (
 
 		ctx context.Context
 
-		size, lastSize uint64
+		parts *partSizes // set by Init
 
 		info *Info
 
@@ -189,7 +195,7 @@ func (d *Download) findSidx(head []byte, size int64) []*SidxRanges {
 			n = size - from
 		}
 		var b bytes.Buffer
-		err := d.transfer(d.ctx, d.URL, &Chunk{Start: uint64(from), End: uint64(from + n - 1)}, &b)
+		err := d.transfer(d.ctx, d.URL, &Chunk{Start: uint64(from), End: uint64(from + n - 1)}, &b, nil)
 		head, base = b.Bytes(), from
 		return err == nil
 	}
@@ -250,7 +256,10 @@ func (d *Download) Init() (err error) {
 
 	// Reset progress counters in case Download is reused.
 	atomic.StoreUint64(&d.size, 0)
-	atomic.StoreUint64(&d.lastSize, 0)
+	atomic.StoreUint64(&d.speed, 0)
+	atomic.StoreUint64(&d.decrypted, 0)
+	atomic.StoreUint64(&d.decryptSpeed, 0)
+	d.parts = new(partSizes)
 
 	d.segments = d.Segments
 	if len(d.segments) == 0 && (d.Playlist || len(d.Keys) > 0 && isPlaylistURL(d.URL)) {
@@ -354,7 +363,7 @@ func (d *Download) Start() (err error) {
 
 	// Single-stream download fallback.
 	if !d.info.Rangeable {
-		return d.transfer(d.ctx, d.URL, nil, io.MultiWriter(file, d))
+		return d.transfer(d.ctx, d.URL, nil, io.MultiWriter(file, d), nil)
 	}
 
 	// Allocate the file completely so that we can write concurrently.
@@ -390,11 +399,18 @@ func (d *Download) StartToTempParts(ctx context.Context) (string, []string, erro
 	return d.DownloadPartsIntoFinalDir(ctx)
 }
 
-// RunProgress runs ProgressFunc based on Interval and updates lastSize.
+// RunProgress runs ProgressFunc based on Interval and measures the speed.
 func (d *Download) RunProgress(fn ProgressFunc) {
+	var download, decrypt meter
+	update := func() {
+		now := time.Now()
+		atomic.StoreUint64(&d.speed, download.add(now, d.Size()))
+		atomic.StoreUint64(&d.decryptSpeed, decrypt.add(now, d.Decrypted()))
+		fn(d)
+	}
 
 	// Always emit final progress update
-	defer fn(d)
+	defer update()
 
 	// Set default interval.
 	if d.Interval == 0 {
@@ -405,8 +421,7 @@ func (d *Download) RunProgress(fn ProgressFunc) {
 	defer ticker.Stop()
 
 	// Show initial progress file for tiny files
-	fn(d)
-	atomic.StoreUint64(&d.lastSize, atomic.LoadUint64(&d.size))
+	update()
 
 	for {
 		select {
@@ -421,8 +436,7 @@ func (d *Download) RunProgress(fn ProgressFunc) {
 				return
 			}
 
-			fn(d)
-			atomic.StoreUint64(&d.lastSize, atomic.LoadUint64(&d.size))
+			update()
 		}
 	}
 }
@@ -442,19 +456,11 @@ func (d *Download) Size() uint64 {
 	return atomic.LoadUint64(&d.size)
 }
 
-// Speed returns download speed.
-func (d *Download) Speed() uint64 {
-	if d.Interval == 0 {
-		return 0
-	}
-	return (atomic.LoadUint64(&d.size) - atomic.LoadUint64(&d.lastSize)) / d.Interval * 1000
-}
-
 // AvgSpeed returns average download speed.
 func (d *Download) AvgSpeed() uint64 {
 
 	if totalMills := d.TotalCost().Milliseconds(); totalMills > 0 {
-		return uint64(atomic.LoadUint64(&d.size) / uint64(totalMills) * 1000)
+		return atomic.LoadUint64(&d.size) * 1000 / uint64(totalMills)
 	}
 
 	return 0
@@ -550,7 +556,7 @@ func (d *Download) addProgress(n int) {
 
 // DownloadChunk downloads a file chunk.
 func (d *Download) DownloadChunk(ctx context.Context, c *Chunk, dest io.Writer) error {
-	return d.transfer(ctx, d.URL, c, io.MultiWriter(dest, d)) // d counts the bytes
+	return d.transfer(ctx, d.URL, c, io.MultiWriter(dest, d), nil) // d counts the bytes
 }
 
 // NewDownload returns new *Download with context.

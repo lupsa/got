@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 )
 
 // A real init segment is far smaller. This only guards against bad input.
@@ -50,7 +51,7 @@ func (d *Download) joinParts(ctx context.Context, parts []part, tmpDir, finalPat
 		var err error
 		if fx == nil {
 			err = saveStream(src, outPath)
-		} else if err = decryptStream(src, fx, filepath.Join(tmpDir, "work.mp4"), outPath); err != nil {
+		} else if err = decryptStream(src, fx, filepath.Join(tmpDir, "work.mp4"), outPath, &d.decrypted); err != nil {
 			err = fmt.Errorf("decrypt: %w", err)
 		}
 		if err != nil {
@@ -145,8 +146,10 @@ func (r *partsReader) Close() error {
 // A fragmented MP4 is decrypted fragment by fragment while it is being read, and
 // comes out with the same size and layout, so its segment index stays valid. Any
 // other file can only be decrypted once all of it is there.
-func decryptStream(src io.Reader, fx *flux, workPath, outPath string) error {
-	s := &fragmentStream{src: src, fx: fx, workPath: workPath}
+//
+// done counts the decrypted bytes.
+func decryptStream(src io.Reader, fx *flux, workPath, outPath string, done *uint64) error {
+	s := &fragmentStream{src: src, fx: fx, workPath: workPath, done: done}
 
 	out, err := os.Create(outPath)
 	if err != nil {
@@ -163,7 +166,11 @@ func decryptStream(src io.Reader, fx *flux, workPath, outPath string) error {
 		return err
 	}
 	if !fragmented {
-		if err := fx.decryptFile(workPath, outPath); err != nil {
+		// Flux doesn't tell how far it is, but its output grows along the way.
+		stop := watchSize(outPath, done)
+		err := fx.decryptFile(workPath, outPath)
+		stop()
+		if err != nil {
 			return err
 		}
 	}
@@ -188,6 +195,7 @@ type fragmentStream struct {
 	fx       *flux
 	workPath string
 	out      *os.File
+	done     *uint64 // decrypted bytes
 
 	init    []byte // everything before the first fragment, still encrypted
 	batch   bytes.Buffer
@@ -318,6 +326,7 @@ func (s *fragmentStream) flush() error {
 		return err
 	}
 
+	atomic.AddUint64(s.done, uint64(n))
 	s.batchAt += n
 	s.batch.Reset()
 	s.hasMoof, s.hasMdat = false, false
@@ -359,6 +368,7 @@ func (s *fragmentStream) decryptBatch() error {
 			return err
 		}
 		s.wrote = true
+		atomic.AddUint64(s.done, uint64(at))
 	}
 	if _, err := f.Seek(at, io.SeekStart); err != nil {
 		return err

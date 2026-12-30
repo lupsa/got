@@ -58,6 +58,7 @@ func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []str
 	}
 
 	parts := d.buildPartsPlan(tmpDir)
+	d.parts.reset(parts)
 
 	if len(d.Keys) > 0 || len(d.segments) > 0 {
 		err := d.joinParts(ctx, parts, tmpDir, finalPath)
@@ -93,7 +94,7 @@ func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []str
 // it is never closed for a part that failed.
 func (d *Download) downloadParts(ctx context.Context, cancel context.CancelFunc, parts []part, ready []chan struct{}) error {
 	return d.forEach(ctx, cancel, len(parts), func(i int) error {
-		if err := d.downloadPart(ctx, parts[i]); err != nil {
+		if err := d.downloadPart(ctx, i, parts[i]); err != nil {
 			if len(d.segments) > 0 {
 				err = fmt.Errorf("part %d of %d, %s: %w", i+1, len(parts), parts[i].url, err)
 			}
@@ -106,7 +107,7 @@ func (d *Download) downloadParts(ctx context.Context, cancel context.CancelFunc,
 	})
 }
 
-func (d *Download) downloadPart(ctx context.Context, p part) error {
+func (d *Download) downloadPart(ctx context.Context, i int, p part) error {
 	f, err := os.Create(p.path)
 	if err != nil {
 		return err
@@ -115,11 +116,21 @@ func (d *Download) downloadPart(ctx context.Context, p part) error {
 	if !p.whole {
 		c = &Chunk{Start: uint64(p.r.Start), End: uint64(p.r.End)}
 	}
-	if err := d.transfer(ctx, p.url, c, io.MultiWriter(f, d)); err != nil {
+	sized := func(n int64) { d.parts.set(i, n, false) }
+	if err := d.transfer(ctx, p.url, c, io.MultiWriter(f, d), sized); err != nil {
 		_ = f.Close()
 		return err
 	}
-	return f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	d.parts.set(i, st.Size(), true)
+	return nil
 }
 
 // buildPartsPlan returns the ordered list of parts to download.

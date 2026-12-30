@@ -146,11 +146,12 @@ func (s *stallReader) Read(b []byte) (int, error) {
 }
 
 // transfer writes the body of URL, or only the chunk c of it, to dest. After a
-// failure it tries again and carries on where it stopped.
-func (d *Download) transfer(ctx context.Context, URL string, c *Chunk, dest io.Writer) error {
+// failure it tries again and carries on where it stopped. Without a chunk, sized is
+// called with the size of the body as soon as the server tells, if it does.
+func (d *Download) transfer(ctx context.Context, URL string, c *Chunk, dest io.Writer, sized func(int64)) error {
 	var done int64
 	return retry(ctx, transferTries, func() (bool, error) {
-		n, err := d.transferOnce(ctx, URL, c, done, dest)
+		n, err := d.transferOnce(ctx, URL, c, done, dest, sized)
 		done += n
 		return n > 0, err
 	})
@@ -158,7 +159,7 @@ func (d *Download) transfer(ctx context.Context, URL string, c *Chunk, dest io.W
 
 // transferOnce is one attempt. It leaves out the first done bytes, and returns
 // how many it wrote.
-func (d *Download) transferOnce(ctx context.Context, URL string, c *Chunk, done int64, dest io.Writer) (n int64, err error) {
+func (d *Download) transferOnce(ctx context.Context, URL string, c *Chunk, done int64, dest io.Writer, sized func(int64)) (n int64, err error) {
 	header := d.Header
 	var contentRange string
 	if c != nil {
@@ -171,6 +172,9 @@ func (d *Download) transferOnce(ctx context.Context, URL string, c *Chunk, done 
 		if c == nil {
 			if res.StatusCode >= 300 {
 				return newStatusError("response status code is not ok:", res)
+			}
+			if sized != nil && res.ContentLength >= 0 {
+				sized(res.ContentLength)
 			}
 			// Without ranges, the start comes along each time.
 			if _, err := io.CopyN(io.Discard, body, done); err != nil {

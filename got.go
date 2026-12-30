@@ -103,6 +103,7 @@ func (g Got) startProgress(dl *Download) (stop func()) {
 	if g.ProgressFunc == nil {
 		return func() {}
 	}
+	dl.Path() // it is worked out only once, and must not be while ProgressFunc asks for it
 	dl.progressStop = make(chan struct{})
 	done := make(chan struct{})
 	go func() {

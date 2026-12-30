@@ -12,15 +12,10 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync/atomic"
 	"syscall"
 
-	"github.com/dustin/go-humanize"
 	"github.com/melbahja/got"
 	"github.com/urfave/cli/v2"
-	"gitlab.com/poldi1405/go-ansi"
-	"gitlab.com/poldi1405/go-indicators/progress"
-	"golang.org/x/term"
 )
 
 var (
@@ -31,7 +26,9 @@ var (
 
 func main() {
 
-	handler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})
+	out := newScreen()
+	log.SetOutput(out)
+	handler := slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelInfo})
 	got.Logger = slog.New(handler)
 
 	// New context.
@@ -110,7 +107,7 @@ func main() {
 			},
 		},
 		Action: func(c *cli.Context) error {
-			return run(ctx, c)
+			return run(ctx, c, out)
 		},
 	}
 
@@ -119,66 +116,11 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, c *cli.Context) error {
+func run(ctx context.Context, c *cli.Context, out *screen) error {
 
-	var (
-		g *got.Got           = got.NewWithContext(ctx)
-		p *progress.Progress = new(progress.Progress)
-	)
-
-	// Set progress style.
-	p.SetStyle(progressStyle)
-
-	// Progress func.
-	g.ProgressFunc = func(d *got.Download) {
-		width := getWidth()
-
-		// 55 is just an estimation of the text shown with the progress.
-		p.Width = width - 55
-		if p.Width < 0 {
-			p.Width = 0
-		}
-
-		size := d.Size()
-		total := d.TotalSize()
-		speed := d.Speed()
-
-		// Unknown total size (no Content-Length / no range support). Don't pretend it's 100%.
-		if total == 0 {
-			fmt.Printf(
-				" %s @ %s/s%s\r",
-				humanize.Bytes(size),
-				humanize.Bytes(speed),
-				ansi.ClearRight(),
-			)
-			return
-		}
-
-		perc, err := progress.GetPercentage(float64(atomic.LoadUint64(&size)), float64(total))
-		if err != nil {
-			perc = 0
-		}
-		if perc > 100 {
-			perc = 100
-		}
-
-		var bar string
-		if width <= 46 || p.Width == 0 {
-			bar = ""
-		} else {
-			bar = r + color(p.GetBar(perc, 100)) + l
-		}
-
-		fmt.Printf(
-			" %6.2f%% %s %s/%s @ %s/s%s\r",
-			perc,
-			bar,
-			humanize.Bytes(size),
-			humanize.Bytes(total),
-			humanize.Bytes(speed),
-			ansi.ClearRight(),
-		)
-	}
+	g := got.NewWithContext(ctx)
+	b := newBatch(out)
+	g.ProgressFunc = b.update
 
 	info, err := os.Stdin.Stat()
 
@@ -254,16 +196,17 @@ func run(ctx context.Context, c *cli.Context) error {
 		if c.Bool("parts") {
 			return errors.New("--join and --parts can't be used together")
 		}
-		return join(c, g, info)
+		return join(c, g, b, info)
 	}
 
-	// Piped stdin
+	// Piped stdin. Start right away, even if more URLs may come.
 	if info.Mode()&os.ModeNamedPipe > 0 || info.Size() > 0 {
-
-		if err := multiDownload(ctx, c, g, bufio.NewScanner(os.Stdin)); err != nil {
+		if err := scanLines(os.Stdin, func(url string) error { return download(c, g, b, url) }); err != nil {
 			return err
 		}
 	}
+
+	var urls []string
 
 	// Batch file.
 	if c.String("file") != "" {
@@ -276,61 +219,40 @@ func run(ctx context.Context, c *cli.Context) error {
 
 		defer file.Close()
 
-		if err := multiDownload(ctx, c, g, bufio.NewScanner(file)); err != nil {
+		if err := scanLines(file, func(url string) error { urls = append(urls, url); return nil }); err != nil {
 			return err
 		}
 	}
 
 	// Download from args.
-	for _, url := range c.Args().Slice() {
+	urls = append(urls, c.Args().Slice()...)
+	b.total = b.n + len(urls)
 
-		if err = download(ctx, c, g, url); err != nil {
+	for _, url := range urls {
+		if err := download(c, g, b, url); err != nil {
 			return err
 		}
-
-		//		fmt.Print(ansi.ClearLine())
-		//		fmt.Println(fmt.Sprintf("✔ %s", url))
 	}
 
+	b.finish()
 	return nil
 }
 
-func getWidth() int {
-
-	if width, _, err := term.GetSize(0); err == nil && width > 0 {
-		return width
-	}
-
-	return 80
-}
-
-func multiDownload(ctx context.Context, c *cli.Context, g *got.Got, scanner *bufio.Scanner) error {
-
+// scanLines calls fn with each line that isn't empty.
+func scanLines(r io.Reader, fn func(line string) error) error {
+	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
-
-		url := strings.TrimSpace(scanner.Text())
-
-		if url == "" {
-			continue
+		if line := strings.TrimSpace(scanner.Text()); line != "" {
+			if err := fn(line); err != nil {
+				return err
+			}
 		}
-
-		if err := download(ctx, c, g, url); err != nil {
-			return err
-		}
-
-		fmt.Print(ansi.ClearLine())
-		//		fmt.Println(fmt.Sprintf("✔ %s", url))
 	}
-
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-
-	return nil
+	return scanner.Err()
 }
 
 // join downloads the parts of one file, from the same places as separate URLs.
-func join(c *cli.Context, g *got.Got, stdin os.FileInfo) error {
+func join(c *cli.Context, g *got.Got, b *batch, stdin os.FileInfo) error {
 	var urls []string
 
 	if stdin.Mode()&os.ModeNamedPipe > 0 || stdin.Size() > 0 {
@@ -374,7 +296,13 @@ func join(c *cli.Context, g *got.Got, stdin os.FileInfo) error {
 	default:
 		dl.Segments = parts
 	}
-	return g.Do(dl)
+	b.total = 1
+	b.next(parts[0].URL)
+	if err := g.Do(dl); err != nil {
+		return err
+	}
+	b.done(dl)
+	return nil
 }
 
 func newDownload(c *cli.Context) *got.Download {
@@ -389,8 +317,7 @@ func newDownload(c *cli.Context) *got.Download {
 	}
 }
 
-func download(ctx context.Context, c *cli.Context, g *got.Got, url string) (err error) {
-	_ = ctx
+func download(c *cli.Context, g *got.Got, b *batch, url string) (err error) {
 
 	if url, err = getURL(url); err != nil {
 		return err
@@ -398,21 +325,22 @@ func download(ctx context.Context, c *cli.Context, g *got.Got, url string) (err 
 
 	dl := newDownload(c)
 	dl.URL = url
+	b.next(url)
 
-	if c.Bool("parts") || len(KeySlice) > 0 {
+	if c.Bool("parts") && len(KeySlice) == 0 {
 		out, _, err := g.DoParts(dl)
 		if err != nil {
-			return err
+			return withURL(url, err)
 		}
-
-		if len(KeySlice) == 0 {
-			fmt.Println()
-			fmt.Println("Parts written to:", out)
-		}
+		b.screen.print("Parts written to: " + out)
 		return nil
 	}
 
-	return g.Do(dl)
+	if err := g.Do(dl); err != nil {
+		return withURL(url, err)
+	}
+	b.done(dl)
+	return nil
 }
 
 func getURL(URL string) (string, error) {
