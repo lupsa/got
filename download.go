@@ -27,8 +27,6 @@ type (
 		Size      uint64
 		Rangeable bool
 		SidxAll   []*SidxRanges
-
-		stream string // media type of the main track, "" if unknown
 	}
 
 	// ProgressFunc to show progress state, called by RunProgress based on interval.
@@ -296,9 +294,7 @@ func (d *Download) tryFetchSidxRanges(ctx context.Context, info *Info) {
 	if _, err := io.ReadFull(res.Body, hdr); err != nil {
 		return
 	}
-	switch string(hdr[4:8]) {
-	case "ftyp", "styp", "sidx", "moov", "moof", "free", "skip":
-	default:
+	if !isLeadingBox(string(hdr[4:8])) {
 		return
 	}
 
@@ -307,8 +303,6 @@ func (d *Download) tryFetchSidxRanges(ctx context.Context, info *Info) {
 		return
 	}
 	buf := append(hdr, rest...)
-
-	info.stream = streamTypeFromReadSeeker(bytes.NewReader(buf))
 
 	// Parse sidx from the probe buffer (must be seekable).
 	sidxAll, err := FromReadSeekerAll(bytes.NewReader(buf))

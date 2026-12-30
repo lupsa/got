@@ -118,32 +118,3 @@ func FromReadSeeker(r io.ReadSeeker) (*SidxRanges, error) {
 
 	return out, nil
 }
-
-// streamTypeFromReadSeeker returns the Shaka Packager stream name ("video",
-// "audio" or "text") of the main track in an MP4 init segment, or "" if unknown.
-// Video wins when a file holds several tracks.
-func streamTypeFromReadSeeker(r io.ReadSeeker) string {
-	boxes, err := mp4.ExtractBoxWithPayload(r, nil, mp4.BoxPath{
-		mp4.BoxTypeMoov(), mp4.BoxTypeTrak(), mp4.BoxTypeMdia(), mp4.BoxTypeHdlr(),
-	})
-	if err != nil {
-		return ""
-	}
-
-	found := map[string]bool{}
-	for _, b := range boxes {
-		if hdlr, ok := b.Payload.(*mp4.Hdlr); ok {
-			found[string(hdlr.HandlerType[:])] = true
-		}
-	}
-
-	switch {
-	case found["vide"]:
-		return "video"
-	case found["soun"]:
-		return "audio"
-	case found["text"], found["subt"]:
-		return "text"
-	}
-	return ""
-}

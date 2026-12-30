@@ -2,14 +2,10 @@ package got
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 )
 
 // part is one byte range of the remote file and the local file it is saved to.
@@ -24,8 +20,8 @@ type part struct {
 // Without keys, the parts are kept: the folder is renamed to "<final>.parts" and
 // returned with the ordered list of part files (init first if present).
 //
-// With keys, the parts are streamed in order to Shaka Packager while they are
-// still downloading. Only the decrypted file is kept, and its path is returned.
+// With keys, the parts are decrypted with Flux while the rest is downloading.
+// Only the decrypted file is kept, and its path is returned.
 func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []string, error) {
 	// Ensure Init() has run (Init fills d.info and d.chunks).
 	if d.info == nil {
@@ -142,120 +138,6 @@ func (d *Download) downloadPart(ctx context.Context, p part) error {
 	return f.Close()
 }
 
-// decryptParts downloads parts in parallel and feeds them in order, through a
-// FIFO, to Shaka Packager, which writes the decrypted file to finalPath.
-func (d *Download) decryptParts(ctx context.Context, parts []part, tmpDir, finalPath string) error {
-	keysArg, err := d.shakaKeysArg()
-	if err != nil {
-		return err
-	}
-
-	fifoPath := filepath.Join(tmpDir, "inpipe")
-	if err := makeFIFO(fifoPath); err != nil {
-		return fmt.Errorf("mkfifo %q: %w", fifoPath, err)
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, d.packagerPath(),
-		fmt.Sprintf("in=%s,format=mp4,stream=%s,output=%s", fifoPath, d.streamType(), finalPath),
-		"--enable_raw_key_decryption",
-		"--keys", keysArg,
-		"--temp_dir", tmpDir,
-		"--io_cache_size", "134217728",
-		"--v=0",
-	)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start packager: %w", err)
-	}
-
-	ready := make([]chan struct{}, len(parts))
-	for i := range ready {
-		ready[i] = make(chan struct{})
-	}
-
-	var (
-		opened  = make(chan struct{}) // the feeder is past opening the FIFO
-		feedC   = make(chan error, 1)
-		packC   = make(chan error, 1)
-		feedErr error
-		packErr error
-	)
-
-	go func() {
-		err := feedParts(runCtx, fifoPath, parts, ready, opened)
-		// A broken pipe means the packager quit; its own exit status says why.
-		if err != nil && !errors.Is(err, syscall.EPIPE) {
-			cancel()
-		}
-		feedC <- err
-	}()
-
-	go func() {
-		err := cmd.Wait()
-		if err != nil {
-			// Stop downloading right away: nothing will read the parts.
-			cancel()
-		}
-		unblockFIFOWriter(fifoPath, opened)
-		packC <- err
-	}()
-
-	dlErr := d.downloadParts(runCtx, cancel, parts, ready)
-	feedErr = <-feedC
-	packErr = <-packC
-
-	// Report the cause, not the cancellations that followed from it.
-	switch {
-	case ctx.Err() != nil:
-		return ctx.Err()
-	case dlErr != nil && !errors.Is(dlErr, context.Canceled):
-		return dlErr
-	case feedErr != nil && !errors.Is(feedErr, context.Canceled) && !errors.Is(feedErr, syscall.EPIPE):
-		return feedErr
-	case packErr != nil:
-		return fmt.Errorf("packager failed: %w", packErr)
-	case feedErr != nil:
-		return fmt.Errorf("packager stopped before reading the whole file: %w", feedErr)
-	}
-	return dlErr
-}
-
-// feedParts writes the parts to the FIFO in order, waiting for each one to be
-// downloaded, and deletes each part once it has been consumed.
-func feedParts(ctx context.Context, fifoPath string, parts []part, ready []chan struct{}, opened chan<- struct{}) error {
-	w, err := os.OpenFile(fifoPath, os.O_WRONLY, 0600)
-	close(opened)
-	if err != nil {
-		return fmt.Errorf("open fifo for write: %w", err)
-	}
-	defer w.Close()
-
-	for i, p := range parts {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ready[i]:
-		}
-
-		f, err := os.Open(p.path)
-		if err != nil {
-			return fmt.Errorf("open part %d (%q): %w", i, p.path, err)
-		}
-		_, err = io.Copy(w, f)
-		_ = f.Close()
-		if err != nil {
-			return fmt.Errorf("stream part %d to packager: %w", i, err)
-		}
-		_ = os.Remove(p.path)
-	}
-	return nil
-}
-
 // buildPartsPlan returns the ordered list of parts to download.
 func (d *Download) buildPartsPlan(tmpDir string) []part {
 	// Prefer sidx init+segments if present.
@@ -265,7 +147,14 @@ func (d *Download) buildPartsPlan(tmpDir string) []part {
 		parts := make([]part, 0, 1+len(sidx.Segments))
 		parts = append(parts, part{r: sidx.Init, path: filepath.Join(tmpDir, "_init.mp4")})
 		for i, seg := range sidx.Segments {
-			parts = append(parts, part{r: seg, path: partPath(tmpDir, i, len(sidx.Segments))})
+			parts = append(parts, part{r: seg, path: partPath(tmpDir, i, len(sidx.Segments)+1)})
+		}
+		// The index may not cover the end of the file.
+		if next := parts[len(parts)-1].r.End + 1; next < int64(d.info.Size) {
+			parts = append(parts, part{
+				r:    Range{Start: next, End: int64(d.info.Size) - 1},
+				path: partPath(tmpDir, len(sidx.Segments), len(sidx.Segments)+1),
+			})
 		}
 		return parts
 	}

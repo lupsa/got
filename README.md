@@ -94,6 +94,13 @@ got --dir /path/to/dir -f urls.txt
 cat urls.txt | got --dir /path/to/dir
 ```
 
+### You can decrypt a CENC-protected file while it downloads:
+```bash
+got -o video.mp4 -k <KID>:<KEY> https://example.com/encrypted.mp4
+```
+This needs [Flux](https://github.com/AstraeLabs/Flux) in your `PATH`, or its location in `FLUX_PATH`. Repeat `-k` for more keys.
+Fragmented MP4 (DASH, CMAF) is decrypted as it arrives. Other files are decrypted once the download ends.
+
 #### Docs for available flags:
 ```bash
 got help

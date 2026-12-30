@@ -88,7 +88,7 @@ func main() {
 			},
 			&cli.StringSliceFlag{
 				Name:    "key",
-				Usage:   `Set kid:key for decryption`,
+				Usage:   `Decrypt while downloading, with this kid:key. Repeatable. Needs flux in PATH or FLUX_PATH.`,
 				Aliases: []string{"k"},
 			},
 			&cli.BoolFlag{
