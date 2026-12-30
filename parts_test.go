@@ -17,6 +17,7 @@ import (
 
 // fakePackager installs a shell script in place of Shaka Packager. The script
 // sees the FIFO as $in, the output path as $out and the stream name as $stream.
+// Use exec for a command that may be killed, so that it leaves no orphan behind.
 func fakePackager(t *testing.T, body string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "packager")
@@ -107,7 +108,7 @@ func TestParts_WithoutKeysKeepsParts(t *testing.T) {
 }
 
 func TestParts_WithKeysFeedsPackagerInOrder(t *testing.T) {
-	fakePackager(t, `cat "$in" > "$out"`)
+	fakePackager(t, `exec cat "$in" > "$out"`)
 	data := patterned(500_000)
 	srv := contentServer(t, data)
 	dest := filepath.Join(t.TempDir(), "out.mp4")
@@ -127,7 +128,7 @@ func TestParts_WithKeysFeedsPackagerInOrder(t *testing.T) {
 
 // Parts finishing while another one fails used to close a channel twice and panic.
 func TestParts_FailingPartReturnsError(t *testing.T) {
-	fakePackager(t, `cat "$in" > "$out"`)
+	fakePackager(t, `exec cat "$in" > "$out"`)
 	data := patterned(200_000)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.Header.Get("Range"), "bytes=50000-") {
@@ -192,7 +193,7 @@ func TestParts_PackagerExitMidStream(t *testing.T) {
 }
 
 func TestParts_CancelledContext(t *testing.T) {
-	fakePackager(t, `cat "$in" > "$out"`)
+	fakePackager(t, `exec cat "$in" > "$out"`)
 	data := patterned(100_000)
 	ctx, cancel := context.WithCancel(context.Background())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
