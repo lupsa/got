@@ -334,12 +334,16 @@ func download(ctx context.Context, c *cli.Context, g *got.Got, url string) (err 
 		Concurrency: c.Uint("concurrency"),
 	}
 
-	if c.Bool("parts") || c.StringSlice("key") != nil {
-		_, _, err := g.DoParts(dl)
+	if c.Bool("parts") || len(KeySlice) > 0 {
+		out, _, err := g.DoParts(dl)
 		if err != nil {
 			return err
 		}
 
+		if len(KeySlice) == 0 {
+			fmt.Println()
+			fmt.Println("Parts written to:", out)
+		}
 		return nil
 	}
 

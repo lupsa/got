@@ -15,8 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"os/exec"
-	"syscall"
 )
 
 // Reuse large copy buffers across goroutines to reduce allocations/GC.
@@ -24,15 +22,13 @@ import (
 var copyBufPool = sync.Pool{New: func() any { return make([]byte, 1024*1024) }}
 
 type (
-	part struct {
-	    r    Range
-	    path string
-	}
 	// Info holds downloadable file info.
 	Info struct {
 		Size      uint64
 		Rangeable bool
 		SidxAll   []*SidxRanges
+
+		stream string // media type of the main track, "" if unknown
 	}
 
 	// ProgressFunc to show progress state, called by RunProgress based on interval.
@@ -294,10 +290,25 @@ func (d *Download) tryFetchSidxRanges(ctx context.Context, info *Info) {
 		return
 	}
 
-	buf, err := io.ReadAll(io.LimitReader(res.Body, end+1))
-	if err != nil || len(buf) == 0 {
+	// Look at the first box before reading on, so files that aren't MP4 don't pay
+	// for the whole probe. Closing the body early drops the rest.
+	hdr := make([]byte, 8)
+	if _, err := io.ReadFull(res.Body, hdr); err != nil {
 		return
 	}
+	switch string(hdr[4:8]) {
+	case "ftyp", "styp", "sidx", "moov", "moof", "free", "skip":
+	default:
+		return
+	}
+
+	rest, err := io.ReadAll(io.LimitReader(res.Body, end+1-int64(len(hdr))))
+	if err != nil {
+		return
+	}
+	buf := append(hdr, rest...)
+
+	info.stream = streamTypeFromReadSeeker(bytes.NewReader(buf))
 
 	// Parse sidx from the probe buffer (must be seekable).
 	sidxAll, err := FromReadSeekerAll(bytes.NewReader(buf))
@@ -635,16 +646,14 @@ func (d *Download) DownloadChunk(ctx context.Context, c *Chunk, dest io.Writer) 
 	// that (incorrectly) sends more data than the requested range.
 	limited := io.LimitReader(res.Body, expectedLen)
 
-		// Count progress by also writing the bytes into d (which only increments the counter).
-		n, err := io.CopyBuffer(io.MultiWriter(dest, d), limited, buf)
-		if err != nil {
-			return err
-		}
-		if n != expectedLen {
-			return fmt.Errorf("range request returned %d bytes, expected %d", n, expectedLen)
-		}
-
-	
+	// Count progress by also writing the bytes into d (which only increments the counter).
+	n, err := io.CopyBuffer(io.MultiWriter(dest, d), limited, buf)
+	if err != nil {
+		return err
+	}
+	if n != expectedLen {
+		return fmt.Errorf("range request returned %d bytes, expected %d", n, expectedLen)
+	}
 
 	return nil
 
@@ -689,254 +698,6 @@ func (d *Download) downloadSingle(ctx context.Context) error {
 	}
 
 }
-
-// DownloadPartsIntoFinalDir downloads init+segments (preferred via sidx) or falls back to d.chunks
-// into a temp folder next to the final output path, then renames it to "<final>.parts".
-//
-// NEW BEHAVIOR (inside same function):
-//   - Still downloads parts in parallel into tmp files.
-//   - A single ordered goroutine waits for each part to finish (init first if present),
-//     then streams its bytes into a FIFO ("inpipe") consumed by packager-osx.
-//     This preserves parallel downloads while guaranteeing ordered feed to packager.
-//
-// Returns: partsDir (final), ordered file list (init first if present).
-func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []string, error) {
-	// Ensure Init() has run (Init fills d.info and d.chunks).
-	if d.info == nil {
-		if ctx != nil {
-			d.ctx = ctx
-		}
-		if err := d.Init(); err != nil {
-			return "", nil, err
-		}
-	}
-
-	// We can only do chunk/segment style when rangeable.
-	if d.info == nil || !d.info.Rangeable {
-		return "", nil, fmt.Errorf("server does not support ranges; cannot download parts")
-	}
-
-	if ctx == nil {
-		ctx = d.ctx
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	finalPath := d.Path() // honors -d via d.Dir join
-	tmpDir := finalPath + ".parts.tmp"
-	finalDir := finalPath + ".parts"
-
-	// Clean any previous tmp dir and ensure it exists.
-	_ = os.RemoveAll(tmpDir)
-	if err := os.MkdirAll(tmpDir, 0755); err != nil {
-		return "", nil, err
-	}
-
-	// Build the plan: ordered list of parts to write.
-	type part struct {
-		r    Range
-		path string
-	}
-	var parts []part
-
-	// Prefer sidx init+segments if present.
-	if d.info.SidxAll != nil && len(d.info.SidxAll) > 0 && d.info.SidxAll[0] != nil {
-		sidx := d.info.SidxAll[0]
-
-		parts = append(parts, part{
-			r:    sidx.Init,
-			path: filepath.Join(tmpDir, "_init.mp4"),
-		})
-
-		width := 4
-		if n := len(sidx.Segments); n >= 10000 {
-			width = 5
-		} else if n >= 100000 {
-			width = 6
-		}
-
-		for i, seg := range sidx.Segments {
-			name := fmt.Sprintf("%0*d.mp4s", width, i)
-			parts = append(parts, part{
-				r:    seg,
-				path: filepath.Join(tmpDir, name),
-			})
-		}
-	} else {
-		// Fallback: use computed d.chunks.
-		width := 4
-		if n := len(d.chunks); n >= 10000 {
-			width = 5
-		} else if n >= 100000 {
-			width = 6
-		}
-
-		for i, ch := range d.chunks {
-			name := fmt.Sprintf("%0*d.mp4s", width, i)
-			parts = append(parts, part{
-				r:    Range{Start: int64(ch.Start), End: int64(ch.End)},
-				path: filepath.Join(tmpDir, name),
-			})
-		}
-	}
-
-	ready := make([]chan struct{}, len(parts))
-	for i := range ready {
-		ready[i] = make(chan struct{})
-	}
-
-	var (
-		once sync.Once
-		errC = make(chan error, 1)
-	)
-	fail := func(err error) {
-		once.Do(func() {
-			// Important: unblock feeder waiting on ready[i]
-			for i := range ready {
-				select {
-				case <-ready[i]:
-					// already closed
-				default:
-					close(ready[i])
-				}
-			}
-			cancel()
-			errC <- err
-		})
-	}
-
-	fifoPath := filepath.Join(tmpDir, "inpipe")
-	_ = os.Remove(fifoPath)
-	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return "", nil, fmt.Errorf("mkfifo %q: %w", fifoPath, err)
-	}
-
-	keysArg, err := d.shakaKeysArg()
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return "", nil, err
-	}
-
-	packagerArgs := []string{
-		fmt.Sprintf("in=%s,format=mp4,stream=video,output=%s", fifoPath, finalPath),
-		"--enable_raw_key_decryption",
-		"--keys", keysArg,
-		"--temp_dir", tmpDir,
-		"--io_cache_size", "134217728",
-		"--v=0",
-	}
-
-	cmd := exec.CommandContext(runCtx, d.packagerPath(), packagerArgs...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Start(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return "", nil, fmt.Errorf("start packager: %w", err)
-	}
-
-	// Single ordered feeder goroutine.
-	go func() {
-		w, err := os.OpenFile(fifoPath, os.O_WRONLY, 0600)
-		if err != nil {
-			fail(fmt.Errorf("open fifo for write: %w", err))
-			return
-		}
-		defer w.Close()
-
-		for i := 0; i < len(parts); i++ {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-ready[i]:
-			}
-
-			// If we were unblocked due to fail(), bail out early.
-			if runCtx.Err() != nil {
-				return
-			}
-
-			f, err := os.Open(parts[i].path)
-			if err != nil {
-				fail(fmt.Errorf("open part %d (%q): %w", i, parts[i].path, err))
-				return
-			}
-
-			_, err = io.Copy(w, f)
-			_ = f.Close()
-			if err != nil {
-				fail(fmt.Errorf("stream part %d to packager: %w", i, err))
-				return
-			}
-
-			// ✅ Delete part after it has been consumed by packager.
-			_ = os.Remove(parts[i].path)
-		}
-	}()
-
-	// Parallel downloads.
-	var (
-		wg  sync.WaitGroup
-		sem = make(chan struct{}, d.Concurrency)
-	)
-
-	for i := range parts {
-		i := i
-		sem <- struct{}{}
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			p := parts[i]
-			f, err := os.Create(p.path)
-			if err != nil {
-				fail(err)
-				return
-			}
-
-			ch := &Chunk{Start: uint64(p.r.Start), End: uint64(p.r.End)}
-			if err := d.DownloadChunk(runCtx, ch, f); err != nil {
-				_ = f.Close()
-				fail(err)
-				return
-			}
-			if err := f.Close(); err != nil {
-				fail(err)
-				return
-			}
-
-			close(ready[i]) // signal feeder that this part is ready
-		}()
-	}
-
-	wg.Wait()
-
-	packagerErr := cmd.Wait()
-
-	select {
-	case err := <-errC:
-		_ = os.RemoveAll(tmpDir)
-		return "", nil, err
-	default:
-	}
-	// If packager failed, remove temp dir and return error.
-	if packagerErr != nil {
-		_ = os.RemoveAll(tmpDir)
-		return "", nil, fmt.Errorf("packager failed: %w", packagerErr)
-	}
-
-	// ✅ Success: remove any leftovers (fifo, temp dir). Keep only final decrypted file at finalPath.
-	_ = os.RemoveAll(tmpDir)
-	_ = os.RemoveAll(finalDir) // in case an older run left it around
-
-	// Return final output as the "dir" and list (least disruptive to callers).
-	return finalPath, []string{finalPath}, nil
-}
-
-
 
 // NewDownload returns new *Download with context.
 func NewDownload(ctx context.Context, URL, dest string) *Download {

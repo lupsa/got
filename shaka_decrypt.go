@@ -21,6 +21,15 @@ func (d *Download) packagerPath() string {
 	return "packager"
 }
 
+// streamType returns the stream to select in the packager. Video is the default
+// when the probe couldn't tell.
+func (d *Download) streamType() string {
+	if d.info != nil && d.info.stream != "" {
+		return d.info.stream
+	}
+	return "video"
+}
+
 // Convert d.Keys (kid:key) into Shaka Packager --keys argument.
 // Shaka expects hex (no 0x), typically 32 hex chars each.
 func (d *Download) shakaKeysArg() (string, error) {
