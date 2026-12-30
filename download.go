@@ -543,8 +543,11 @@ func (d *Download) Path() string {
 		// Name the result after its parts, not after the playlist.
 		if len(d.segments) > 0 && d.Dest == "" {
 			ext := ".mp4"
-			if u, err := url.Parse(d.segments[0].URL); err == nil && strings.EqualFold(filepath.Ext(u.Path), ".ts") {
-				ext = ".ts"
+			if u, err := url.Parse(d.segments[0].URL); err == nil {
+				switch e := strings.ToLower(filepath.Ext(u.Path)); e {
+				case ".ts", ".vtt", ".srt":
+					ext = e
+				}
 			}
 			d.path = strings.TrimSuffix(d.path, filepath.Ext(d.path)) + ext
 		}

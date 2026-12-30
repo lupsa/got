@@ -148,7 +148,7 @@ func (b *batch) done(d *got.Download) {
 		count = strings.TrimSuffix(b.label(""), " ")
 	}
 	decrypted := ""
-	if len(d.Keys) > 0 {
+	if d.Decrypted() > 0 {
 		decrypted = ", decrypted"
 	}
 	took := d.TotalCost()

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -64,6 +65,9 @@ func (d *Download) joinParts(ctx context.Context, parts []part, tmpDir, finalPat
 			s := &fragmentStream{src: src, pool: pool, cancel: cancel, done: &d.decrypted, fetchIndex: fetchIndex}
 			if err = s.decrypt(filepath.Join(tmpDir, "whole.mp4"), outPath); err != nil {
 				err = fmt.Errorf("decrypt: %w", err)
+				if len(d.segments) > 0 {
+					err = fmt.Errorf("%s (first of %d parts): %w", d.segments[0].URL, len(d.segments), err)
+				}
 			}
 		}
 		if err != nil {
@@ -166,6 +170,23 @@ func (s *fragmentStream) decrypt(wholePath, outPath string) error {
 	defer out.Close()
 	s.out, s.wholePath, s.batch = out, wholePath, newBatch()
 
+	head := make([]byte, sniffSize)
+	n, err := io.ReadFull(s.src, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return err
+	}
+	head = head[:n]
+	s.src = io.MultiReader(bytes.NewReader(head), s.src)
+	if isSubtitles(head) { // there is nothing to decrypt
+		if _, err := io.Copy(out, s.src); err != nil {
+			return err
+		}
+		return out.Close()
+	}
+	if err := notEncrypted(head); err != nil {
+		return err
+	}
+
 	decrypted, err := s.run()
 	// A failed job stops everything else, so its error is the one that matters.
 	s.jobs.Wait()
@@ -189,7 +210,13 @@ func (s *fragmentStream) decrypt(wholePath, outPath string) error {
 	defer s.pool.put(w)
 	// Flux doesn't tell how far it is, but its output grows along the way.
 	defer watchSize(outPath, s.done)()
-	return w.decryptFile(wholePath, outPath, s.pool.check(fullCheck))
+	if err := w.decryptFile(wholePath, outPath, s.pool.check(fullCheck)); err != nil {
+		if strings.Contains(err.Error(), "unknown input container") {
+			err = fmt.Errorf("this isn't an MP4 file, or all of it is encrypted, not only the media. It starts with %s (%w)", start(string(head)), err)
+		}
+		return err
+	}
+	return nil
 }
 
 // start runs a job once there is a free Flux daemon for it. If the job fails, the
