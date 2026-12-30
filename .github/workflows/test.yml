@@ -4,8 +4,12 @@ jobs:
   test:
     strategy:
       matrix:
-        go-version: [1.21.x]
+        go-version: [1.21.x, stable]
         os: [ubuntu-latest, macos-latest]
+        exclude:
+        # Binaries from Go 1.21 don't start on current macOS (no LC_UUID).
+        - go-version: 1.21.x
+          os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
     - name: Install Go
