@@ -40,7 +40,7 @@ func (m *meter) add(now time.Time, n uint64) uint64 {
 func (d *Download) Speed() uint64 { return atomic.LoadUint64(&d.speed) }
 
 // Decrypted returns how many bytes have been decrypted. This starts while the
-// file is downloading if it is fragmented, and otherwise once it is complete.
+// file is downloading, except for a few kinds that Flux needs all of.
 func (d *Download) Decrypted() uint64 { return atomic.LoadUint64(&d.decrypted) }
 
 // DecryptSpeed is like Speed, for Decrypted.

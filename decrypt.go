@@ -43,6 +43,11 @@ func (d *Download) joinParts(ctx context.Context, parts []part, tmpDir, finalPat
 		ready[i] = make(chan struct{})
 	}
 
+	var fetchIndex func(at int64) ([]byte, int64)
+	if d.info.Rangeable && len(d.segments) == 0 {
+		fetchIndex = func(at int64) ([]byte, int64) { return d.fetchIndex(runCtx, at) }
+	}
+
 	outPath := filepath.Join(tmpDir, "decrypted.mp4")
 	outC := make(chan error, 1)
 	go func() {
@@ -51,7 +56,7 @@ func (d *Download) joinParts(ctx context.Context, parts []part, tmpDir, finalPat
 		var err error
 		if fx == nil {
 			err = saveStream(src, outPath)
-		} else if err = decryptStream(src, fx, filepath.Join(tmpDir, "work.mp4"), outPath, &d.decrypted); err != nil {
+		} else if err = decryptStream(src, fx, filepath.Join(tmpDir, "work.mp4"), outPath, &d.decrypted, fetchIndex); err != nil {
 			err = fmt.Errorf("decrypt: %w", err)
 		}
 		if err != nil {
@@ -143,13 +148,14 @@ func (r *partsReader) Close() error {
 // decryptStream reads an encrypted file from src and writes the decrypted one to
 // outPath.
 //
-// A fragmented MP4 is decrypted fragment by fragment while it is being read, and
-// comes out with the same size and layout, so its segment index stays valid. Any
+// An MP4 is decrypted piece by piece while it is being read. If it is fragmented,
+// it comes out with the same size and layout, so its segment index stays valid. Any
 // other file can only be decrypted once all of it is there.
 //
-// done counts the decrypted bytes.
-func decryptStream(src io.Reader, fx *flux, workPath, outPath string, done *uint64) error {
-	s := &fragmentStream{src: src, fx: fx, workPath: workPath, done: done}
+// done counts the decrypted bytes. fetchIndex gets the moov box that starts at or
+// after a position in the file ahead of time, and is nil if that isn't possible.
+func decryptStream(src io.Reader, fx *flux, workPath, outPath string, done *uint64, fetchIndex func(at int64) ([]byte, int64)) error {
+	s := &fragmentStream{src: src, fx: fx, workPath: workPath, done: done, fetchIndex: fetchIndex}
 
 	out, err := os.Create(outPath)
 	if err != nil {
@@ -158,14 +164,14 @@ func decryptStream(src io.Reader, fx *flux, workPath, outPath string, done *uint
 	defer out.Close()
 	s.out = out
 
-	fragmented, err := s.run()
+	decrypted, err := s.run()
 	if err != nil {
 		return err
 	}
 	if err := out.Close(); err != nil {
 		return err
 	}
-	if !fragmented {
+	if !decrypted {
 		// Flux doesn't tell how far it is, but its output grows along the way.
 		stop := watchSize(outPath, done)
 		err := fx.decryptFile(workPath, outPath)
@@ -197,16 +203,19 @@ type fragmentStream struct {
 	out      *os.File
 	done     *uint64 // decrypted bytes
 
+	fetchIndex func(at int64) ([]byte, int64)
+
 	init    []byte // everything before the first fragment, still encrypted
 	batch   bytes.Buffer
 	batchAt int64 // offset of the batch in the file
-	hasMoov bool  // the init has the track info that decryption needs
-	wrote   bool  // the clear init has been written to out
-	hasMoof bool  // the batch holds at least one fragment
-	hasMdat bool  // the last fragment in the batch has its data
+	moovAt  int   // where the moov box, which has the track info, is in init
+	moovEnd int
+	wrote   bool // the clear init has been written to out
+	hasMoof bool // the batch holds at least one fragment
+	hasMdat bool // the last fragment in the batch has its data
 }
 
-// run reports false if the file isn't a fragmented MP4. All of it is then in
+// run reports false if the file can't be decrypted piece by piece. All of it is then in
 // workPath, still encrypted.
 func (s *fragmentStream) run() (bool, error) {
 	fragmented := false
@@ -221,11 +230,21 @@ func (s *fragmentStream) run() (bool, error) {
 		}
 
 		if !fragmented {
+			if err == nil && typ == "mdat" {
+				st, err := s.newSampleStream(hdr, size)
+				if err == nil {
+					return true, st.run(hdr)
+				}
+				if err != errIndex {
+					return false, err
+				}
+				logDebug("Decrypting once the file is complete", "reason", err)
+			}
 			if err != nil || typ == "mdat" || (len(s.init) == 0 && !isLeadingBox(typ)) {
 				return false, s.spoolRest(hdr)
 			}
 			if typ != "moof" {
-				s.hasMoov = s.hasMoov || typ == "moov"
+				start := len(s.init)
 				if err := s.readBody(hdr, size, func(b []byte) error {
 					if len(s.init)+len(b) > maxInitSize {
 						return fmt.Errorf("init segment is larger than %d MiB", maxInitSize>>20)
@@ -235,9 +254,12 @@ func (s *fragmentStream) run() (bool, error) {
 				}); err != nil {
 					return false, err
 				}
+				if typ == "moov" {
+					s.moovAt, s.moovEnd = start, len(s.init)
+				}
 				continue
 			}
-			if !s.hasMoov {
+			if s.moovEnd == 0 {
 				return false, errors.New("there is no init segment (moov) before the first fragment; in a list of parts, it goes first")
 			}
 			fragmented = true
@@ -445,8 +467,9 @@ func shiftOffsets(b []byte, by int64) {
 	})
 }
 
-// eachBox calls fn for each box in b, up to the first one that is cut off.
-func eachBox(b []byte, fn func(typ string, payload []byte)) {
+// eachBox calls fn for each box in b, up to the first one that is cut off. It
+// returns what is left.
+func eachBox(b []byte, fn func(typ string, payload []byte)) (rest []byte) {
 	for len(b) >= 8 {
 		start, size := uint64(8), uint64(binary.BigEndian.Uint32(b))
 		switch {
@@ -456,9 +479,10 @@ func eachBox(b []byte, fn func(typ string, payload []byte)) {
 			start, size = 16, binary.BigEndian.Uint64(b[8:])
 		}
 		if size < start || size > uint64(len(b)) {
-			return
+			return b
 		}
 		fn(string(b[4:8]), b[start:size])
 		b = b[size:]
 	}
+	return b
 }

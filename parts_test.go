@@ -66,6 +66,12 @@ func fakeDecrypt(job fluxJob) error {
 	if bytes.Index(b, []byte("moof")) > 64<<20 {
 		return errors.New("init section is too large") // like the real one
 	}
+	if bytes.Contains(b, []byte("senc")) {
+		if err := fakeDecryptSamples(b, !job.SkipKeyCheck); err != nil {
+			return err
+		}
+		return os.WriteFile(job.Input, b, 0644)
+	}
 	for at := 0; at < len(b); {
 		size := int(binary.BigEndian.Uint32(b[at:]))
 		body := b[at+8 : at+size]

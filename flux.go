@@ -50,6 +50,8 @@ type fluxJob struct {
 	Output  string   `json:"output,omitempty"`
 	InPlace bool     `json:"in_place,omitempty"`
 	Keys    []string `json:"keys"`
+
+	SkipKeyCheck bool `json:"skip_key_sanity_check,omitempty"`
 }
 
 // startFlux starts the daemon. Keys are sent over stdin, so they don't show up
@@ -87,6 +89,26 @@ func startFlux(ctx context.Context, keys []*RawKeys) (*flux, error) {
 // decryptInPlace decrypts a fragmented MP4 without changing its size or layout.
 func (f *flux) decryptInPlace(path string) error {
 	return f.do(fluxJob{Input: path, InPlace: true})
+}
+
+// decryptPiece is like decryptInPlace. The key check can be left out if it has been
+// done before for all tracks.
+func (f *flux) decryptPiece(path string, checked bool) error {
+	return f.do(fluxJob{Input: path, InPlace: true, SkipKeyCheck: checked})
+}
+
+// sharedKID reports whether there are several keys with the same ID.
+func (f *flux) sharedKID() bool {
+	seen := map[string]bool{}
+	for _, k := range f.keys {
+		kid, _, _ := strings.Cut(k, ":")
+		kid = strings.ToLower(strings.ReplaceAll(kid, "-", ""))
+		if seen[kid] {
+			return true
+		}
+		seen[kid] = true
+	}
+	return false
 }
 
 // decryptFile decrypts a whole file of any kind that Flux supports.

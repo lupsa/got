@@ -99,7 +99,7 @@ cat urls.txt | got --dir /path/to/dir
 got -o video.mp4 -k <KID>:<KEY> https://example.com/encrypted.mp4
 ```
 This needs [Flux](https://github.com/AstraeLabs/Flux) in your `PATH`, or its location in `FLUX_PATH`. Repeat `-k` for more keys.
-Fragmented MP4 (DASH, CMAF) is decrypted as it arrives. Other files are decrypted once the download ends.
+MP4 files are decrypted as they arrive, whether they are fragmented (DASH, CMAF) or not, so there is no second wait after the download. The few that Flux needs all of, like those that change keys along the way, are decrypted once the download ends.
 
 ### If the file is already split into parts, you get one decrypted file too:
 ```bash
