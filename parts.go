@@ -8,10 +8,12 @@ import (
 	"sync"
 )
 
-// part is one byte range of the remote file and the local file it is saved to.
+// part is one piece of the remote file and the local file it is saved to.
 type part struct {
-	r    Range
-	path string
+	url   string
+	r     Range
+	whole bool // all of url, so r is not set
+	path  string
 }
 
 // DownloadPartsIntoFinalDir downloads init+segments (preferred via sidx) or falls
@@ -22,6 +24,9 @@ type part struct {
 //
 // With keys, the parts are decrypted with Flux while the rest is downloading.
 // Only the decrypted file is kept, and its path is returned.
+//
+// If the file is stored in pieces (see Segments and Playlist), those are the
+// parts. They are always joined into one file, with or without keys.
 func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []string, error) {
 	// Ensure Init() has run (Init fills d.info and d.chunks).
 	if d.info == nil {
@@ -33,8 +38,8 @@ func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []str
 		}
 	}
 
-	// We can only do chunk/segment style when rangeable.
-	if !d.info.Rangeable {
+	// We can only split a file ourselves when rangeable.
+	if !d.info.Rangeable && len(d.segments) == 0 {
 		return "", nil, fmt.Errorf("server does not support ranges; cannot download parts")
 	}
 
@@ -54,8 +59,8 @@ func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []str
 
 	parts := d.buildPartsPlan(tmpDir)
 
-	if len(d.Keys) > 0 {
-		err := d.decryptParts(ctx, parts, tmpDir, finalPath)
+	if len(d.Keys) > 0 || len(d.segments) > 0 {
+		err := d.joinParts(ctx, parts, tmpDir, finalPath)
 		_ = os.RemoveAll(tmpDir)
 		if err != nil {
 			return "", nil, err
@@ -106,6 +111,9 @@ func (d *Download) downloadParts(ctx context.Context, cancel context.CancelFunc,
 			defer func() { <-sem }()
 
 			if err := d.downloadPart(ctx, parts[i]); err != nil {
+				if len(d.segments) > 0 {
+					err = fmt.Errorf("part %d of %d, %s: %w", i+1, len(parts), parts[i].url, err)
+				}
 				once.Do(func() {
 					firstErr = err
 					cancel()
@@ -131,7 +139,12 @@ func (d *Download) downloadPart(ctx context.Context, p part) error {
 	if err != nil {
 		return err
 	}
-	if err := d.DownloadChunk(ctx, &Chunk{Start: uint64(p.r.Start), End: uint64(p.r.End)}, f); err != nil {
+	if p.whole {
+		err = d.downloadWhole(ctx, p.url, f)
+	} else {
+		err = d.downloadRange(ctx, p.url, &Chunk{Start: uint64(p.r.Start), End: uint64(p.r.End)}, f)
+	}
+	if err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -140,18 +153,31 @@ func (d *Download) downloadPart(ctx context.Context, p part) error {
 
 // buildPartsPlan returns the ordered list of parts to download.
 func (d *Download) buildPartsPlan(tmpDir string) []part {
+	// The file already comes in parts.
+	if len(d.segments) > 0 {
+		parts := make([]part, len(d.segments))
+		for i, s := range d.segments {
+			parts[i] = part{url: s.URL, whole: s.Range == nil, path: partPath(tmpDir, i, len(parts))}
+			if s.Range != nil {
+				parts[i].r = *s.Range
+			}
+		}
+		return parts
+	}
+
 	// Prefer sidx init+segments if present.
 	if len(d.info.SidxAll) > 0 && d.info.SidxAll[0] != nil {
 		sidx := d.info.SidxAll[0]
 
 		parts := make([]part, 0, 1+len(sidx.Segments))
-		parts = append(parts, part{r: sidx.Init, path: filepath.Join(tmpDir, "_init.mp4")})
+		parts = append(parts, part{url: d.URL, r: sidx.Init, path: filepath.Join(tmpDir, "_init.mp4")})
 		for i, seg := range sidx.Segments {
-			parts = append(parts, part{r: seg, path: partPath(tmpDir, i, len(sidx.Segments)+1)})
+			parts = append(parts, part{url: d.URL, r: seg, path: partPath(tmpDir, i, len(sidx.Segments)+1)})
 		}
 		// The index may not cover the end of the file.
 		if next := parts[len(parts)-1].r.End + 1; next < int64(d.info.Size) {
 			parts = append(parts, part{
+				url:  d.URL,
 				r:    Range{Start: next, End: int64(d.info.Size) - 1},
 				path: partPath(tmpDir, len(sidx.Segments), len(sidx.Segments)+1),
 			})
@@ -163,6 +189,7 @@ func (d *Download) buildPartsPlan(tmpDir string) []part {
 	parts := make([]part, 0, len(d.chunks))
 	for i, ch := range d.chunks {
 		parts = append(parts, part{
+			url:  d.URL,
 			r:    Range{Start: int64(ch.Start), End: int64(ch.End)},
 			path: partPath(tmpDir, i, len(d.chunks)),
 		})

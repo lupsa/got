@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -61,6 +62,16 @@ type (
 		startedAt time.Time
 
 		Keys []*RawKeys
+
+		// Segments are the parts of the file, in order, if it is stored in pieces.
+		// They are downloaded instead of URL, and joined into one file.
+		Segments []Segment
+
+		// Playlist means that URL is an HLS media playlist (.m3u8) that lists the
+		// parts. With Keys, this goes without saying for a URL that ends in .m3u8.
+		Playlist bool
+
+		segments []Segment // from Segments or the playlist
 	}
 
 	GotHeader struct {
@@ -334,6 +345,21 @@ func (d *Download) Init() (err error) {
 	atomic.StoreUint64(&d.size, 0)
 	atomic.StoreUint64(&d.lastSize, 0)
 
+	d.segments = d.Segments
+	if len(d.segments) == 0 && (d.Playlist || len(d.Keys) > 0 && isPlaylistURL(d.URL)) {
+		if d.segments, err = d.fetchPlaylist(); err != nil {
+			return err
+		}
+	}
+	if len(d.segments) > 0 {
+		// The total size stays unknown: asking for it takes a request for each part.
+		d.info = &Info{}
+		if d.Concurrency == 0 {
+			d.Concurrency = getDefaultConcurrency()
+		}
+		return nil
+	}
+
 	// Get URL info and partial content support state (no disk IO here).
 	if d.info, err = d.GetInfo(); err != nil {
 		return err
@@ -394,6 +420,11 @@ func (d *Download) Init() (err error) {
 // Start downloads the file chunks, and merges them.
 // Must be called only after init
 func (d *Download) Start() (err error) {
+	if len(d.segments) > 0 {
+		_, _, err := d.DownloadPartsIntoFinalDir(d.ctx)
+		return err
+	}
+
 	// Single-stream download fallback.
 	if d.info.Rangeable == false {
 		return d.downloadSingle(d.ctx)
@@ -449,7 +480,7 @@ func (d *Download) StartToTempParts(ctx context.Context) (string, []string, erro
 	}
 
 	// For non-range servers, you can't chunk-dump; fall back or error.
-	if d.info != nil && d.info.Rangeable == false {
+	if d.info != nil && d.info.Rangeable == false && len(d.segments) == 0 {
 		return "", nil, fmt.Errorf("server does not support ranges; cannot dump parts")
 	}
 
@@ -588,6 +619,14 @@ func (d *Download) Path() string {
 				d.path = path
 			}
 		}
+		// Name the result after its parts, not after the playlist.
+		if len(d.segments) > 0 && d.Dest == "" {
+			ext := ".mp4"
+			if u, err := url.Parse(d.segments[0].URL); err == nil && strings.EqualFold(filepath.Ext(u.Path), ".ts") {
+				ext = ".ts"
+			}
+			d.path = strings.TrimSuffix(d.path, filepath.Ext(d.path)) + ext
+		}
 		d.path = filepath.Join(d.Dir, d.path)
 	}
 
@@ -600,6 +639,10 @@ func (d *Download) addProgress(n int) {
 
 // DownloadChunk downloads a file chunk.
 func (d *Download) DownloadChunk(ctx context.Context, c *Chunk, dest io.Writer) error {
+	return d.downloadRange(ctx, d.URL, c, dest)
+}
+
+func (d *Download) downloadRange(ctx context.Context, URL string, c *Chunk, dest io.Writer) error {
 
 	var (
 		err error
@@ -607,7 +650,7 @@ func (d *Download) DownloadChunk(ctx context.Context, c *Chunk, dest io.Writer) 
 		res *http.Response
 	)
 
-	if req, err = NewRequest(ctx, "GET", d.URL, d.Header); err != nil {
+	if req, err = NewRequest(ctx, "GET", URL, d.Header); err != nil {
 		return err
 	}
 
@@ -665,14 +708,25 @@ func (d *Download) downloadSingle(ctx context.Context) error {
 	}
 	defer file.Close()
 
-	req, err := NewRequest(ctx, "GET", d.URL, d.Header)
+	if d.Keys != nil {
+		return fmt.Errorf("Implement decryption of parts")
+	}
+	if err := d.downloadWhole(ctx, d.URL, file); err != nil {
+		logWarn("GET %s failed: %v", d.URL, err)
+		return err
+	}
+	return nil
+}
+
+// downloadWhole downloads all of URL with a single request.
+func (d *Download) downloadWhole(ctx context.Context, URL string, dest io.Writer) error {
+	req, err := NewRequest(ctx, "GET", URL, d.Header)
 	if err != nil {
 		return err
 	}
 
 	res, err := d.Client.Do(req)
 	if err != nil {
-		logWarn("GET %s failed: %v", d.URL, err)
 		return err
 	}
 	defer res.Body.Close()
@@ -684,13 +738,8 @@ func (d *Download) downloadSingle(ctx context.Context) error {
 	buf := copyBufPool.Get().([]byte)
 	defer copyBufPool.Put(buf)
 
-	if d.Keys != nil {
-		return fmt.Errorf("Implement decryption of parts")
-	} else {
-		_, err = io.CopyBuffer(io.MultiWriter(file, d), res.Body, buf)
-		return err
-	}
-
+	_, err = io.CopyBuffer(io.MultiWriter(dest, d), res.Body, buf)
+	return err
 }
 
 // NewDownload returns new *Download with context.

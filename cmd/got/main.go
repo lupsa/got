@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net/url"
@@ -94,6 +95,11 @@ func main() {
 			&cli.BoolFlag{
 				Name:  "parts",
 				Usage: "Download into a temp directory as init + media chunks (N_m3u8DL-RE style)",
+			},
+			&cli.BoolFlag{
+				Name:    "join",
+				Usage:   "Treat the URLs as the parts of one file, in order, and join them. A single URL is a .m3u8 playlist of the parts.",
+				Aliases: []string{"j"},
 			},
 		},
 		Version: version,
@@ -244,6 +250,13 @@ func run(ctx context.Context, c *cli.Context) error {
 
 	}
 
+	if c.Bool("join") {
+		if c.Bool("parts") {
+			return errors.New("--join and --parts can't be used together")
+		}
+		return join(c, g, info)
+	}
+
 	// Piped stdin
 	if info.Mode()&os.ModeNamedPipe > 0 || info.Size() > 0 {
 
@@ -316,15 +329,56 @@ func multiDownload(ctx context.Context, c *cli.Context, g *got.Got, scanner *buf
 	return nil
 }
 
-func download(ctx context.Context, c *cli.Context, g *got.Got, url string) (err error) {
-	_ = ctx
+// join downloads the parts of one file, from the same places as separate URLs.
+func join(c *cli.Context, g *got.Got, stdin os.FileInfo) error {
+	var urls []string
 
-	if url, err = getURL(url); err != nil {
-		return err
+	if stdin.Mode()&os.ModeNamedPipe > 0 || stdin.Size() > 0 {
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		urls = append(urls, strings.Split(string(b), "\n")...)
+	}
+	if c.String("file") != "" {
+		b, err := os.ReadFile(c.String("file"))
+		if err != nil {
+			return err
+		}
+		urls = append(urls, strings.Split(string(b), "\n")...)
+	}
+	urls = append(urls, c.Args().Slice()...)
+
+	var parts []got.Segment
+	for _, u := range urls {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		if strings.HasPrefix(u, "#") {
+			return fmt.Errorf("%q is not a URL. To use a playlist, pass the URL of the .m3u8", u)
+		}
+		u, err := getURL(u)
+		if err != nil {
+			return err
+		}
+		parts = append(parts, got.Segment{URL: u})
 	}
 
-	dl := &got.Download{
-		URL:         url,
+	dl := newDownload(c)
+	switch len(parts) {
+	case 0:
+		return errors.New("--join needs the URLs of the parts, or of a .m3u8 playlist")
+	case 1:
+		dl.URL, dl.Playlist = parts[0].URL, true
+	default:
+		dl.Segments = parts
+	}
+	return g.Do(dl)
+}
+
+func newDownload(c *cli.Context) *got.Download {
+	return &got.Download{
 		Dir:         c.String("dir"),
 		Dest:        c.String("output"),
 		Header:      HeaderSlice,
@@ -333,6 +387,17 @@ func download(ctx context.Context, c *cli.Context, g *got.Got, url string) (err 
 		ChunkSize:   c.Uint64("size"),
 		Concurrency: c.Uint("concurrency"),
 	}
+}
+
+func download(ctx context.Context, c *cli.Context, g *got.Got, url string) (err error) {
+	_ = ctx
+
+	if url, err = getURL(url); err != nil {
+		return err
+	}
+
+	dl := newDownload(c)
+	dl.URL = url
 
 	if c.Bool("parts") || len(KeySlice) > 0 {
 		out, _, err := g.DoParts(dl)

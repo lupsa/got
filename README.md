@@ -101,6 +101,18 @@ got -o video.mp4 -k <KID>:<KEY> https://example.com/encrypted.mp4
 This needs [Flux](https://github.com/AstraeLabs/Flux) in your `PATH`, or its location in `FLUX_PATH`. Repeat `-k` for more keys.
 Fragmented MP4 (DASH, CMAF) is decrypted as it arrives. Other files are decrypted once the download ends.
 
+### If the file is already split into parts, you get one decrypted file too:
+```bash
+# From an HLS playlist
+got -o video.mp4 -k <KID>:<KEY> https://example.com/video/index.m3u8
+
+# From a list with one URL per line, the init segment first
+got --join -o video.mp4 -k <KID>:<KEY> -f parts.txt
+```
+The parts can be separate files, or byte ranges of one file (`#EXT-X-BYTERANGE`). A master playlist isn't followed, but the error lists the playlists in it.
+Without `-k`, `--join` puts the parts together as they are. It also takes the URL of a playlist.
+Headers set with `-H` are sent with the request for every part, whichever host it is on.
+
 #### Docs for available flags:
 ```bash
 got help

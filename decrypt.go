@@ -20,19 +20,23 @@ const (
 	maxInitSize = 64 << 20
 )
 
-// decryptParts downloads parts in parallel and decrypts them in order as they
-// arrive. The result appears at finalPath only once it is complete.
-func (d *Download) decryptParts(ctx context.Context, parts []part, tmpDir, finalPath string) error {
+// joinParts downloads parts in parallel and puts them together in order as they
+// arrive, decrypted if there are keys. The result appears at finalPath only once
+// it is complete.
+func (d *Download) joinParts(ctx context.Context, parts []part, tmpDir, finalPath string) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	// Start Flux first: if it's missing, say so before downloading anything.
-	fx, err := startFlux(runCtx, d.Keys)
-	if err != nil {
-		return err
+	var fx *flux
+	if len(d.Keys) > 0 {
+		var err error
+		if fx, err = startFlux(runCtx, d.Keys); err != nil {
+			return err
+		}
+		defer fx.close()
+		defer cancel()
 	}
-	defer fx.close()
-	defer cancel()
 
 	ready := make([]chan struct{}, len(parts))
 	for i := range ready {
@@ -40,19 +44,24 @@ func (d *Download) decryptParts(ctx context.Context, parts []part, tmpDir, final
 	}
 
 	outPath := filepath.Join(tmpDir, "decrypted.mp4")
-	decC := make(chan error, 1)
+	outC := make(chan error, 1)
 	go func() {
 		src := &partsReader{ctx: runCtx, parts: parts, ready: ready}
 		defer src.Close()
-		err := decryptStream(src, fx, filepath.Join(tmpDir, "work.mp4"), outPath)
+		var err error
+		if fx == nil {
+			err = saveStream(src, outPath)
+		} else if err = decryptStream(src, fx, filepath.Join(tmpDir, "work.mp4"), outPath); err != nil {
+			err = fmt.Errorf("decrypt: %w", err)
+		}
 		if err != nil {
 			cancel() // stop downloading right away
 		}
-		decC <- err
+		outC <- err
 	}()
 
 	dlErr := d.downloadParts(runCtx, cancel, parts, ready)
-	decErr := <-decC
+	outErr := <-outC
 
 	// Report the cause, not the cancellations that followed from it.
 	switch {
@@ -60,8 +69,8 @@ func (d *Download) decryptParts(ctx context.Context, parts []part, tmpDir, final
 		return ctx.Err()
 	case dlErr != nil && !errors.Is(dlErr, context.Canceled):
 		return dlErr
-	case decErr != nil:
-		return fmt.Errorf("decrypt: %w", decErr)
+	case outErr != nil:
+		return outErr
 	case dlErr != nil:
 		return dlErr
 	}
@@ -95,6 +104,9 @@ func (r *partsReader) Read(b []byte) (int, error) {
 			}
 			r.cur = f
 			r.next++
+			if r.next > 1 && isWholeMP4(f) {
+				return 0, fmt.Errorf("part %d of %d is an MP4 file of its own, not a piece of the first one", r.next, len(r.parts))
+			}
 		}
 
 		n, err := r.cur.Read(b)
@@ -107,6 +119,14 @@ func (r *partsReader) Read(b []byte) (int, error) {
 		}
 		return n, err
 	}
+}
+
+// isWholeMP4 reports whether f starts like an MP4 file does, rather than like a
+// piece of one. Joined files would play only up to the end of the first.
+func isWholeMP4(f *os.File) bool {
+	hdr := make([]byte, 8)
+	_, err := f.ReadAt(hdr, 0)
+	return err == nil && string(hdr[4:]) == "ftyp"
 }
 
 // Close closes and deletes the part being read, if any.
@@ -151,6 +171,19 @@ func decryptStream(src io.Reader, fx *flux, workPath, outPath string) error {
 	return os.Remove(workPath)
 }
 
+// saveStream writes src to a new file.
+func saveStream(src io.Reader, path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := io.Copy(f, src); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 type fragmentStream struct {
 	src      io.Reader
 	fx       *flux
@@ -160,6 +193,7 @@ type fragmentStream struct {
 	init    []byte // everything before the first fragment, still encrypted
 	batch   bytes.Buffer
 	batchAt int64 // offset of the batch in the file
+	hasMoov bool  // the init has the track info that decryption needs
 	wrote   bool  // the clear init has been written to out
 	hasMoof bool  // the batch holds at least one fragment
 	hasMdat bool  // the last fragment in the batch has its data
@@ -185,6 +219,7 @@ func (s *fragmentStream) run() (bool, error) {
 				return false, s.spoolRest(hdr)
 			}
 			if typ != "moof" {
+				s.hasMoov = s.hasMoov || typ == "moov"
 				if err := s.readBody(hdr, size, func(b []byte) error {
 					if len(s.init)+len(b) > maxInitSize {
 						return fmt.Errorf("init segment is larger than %d MiB", maxInitSize>>20)
@@ -195,6 +230,9 @@ func (s *fragmentStream) run() (bool, error) {
 					return false, err
 				}
 				continue
+			}
+			if !s.hasMoov {
+				return false, errors.New("there is no init segment (moov) before the first fragment; in a list of parts, it goes first")
 			}
 			fragmented = true
 			s.batchAt = int64(len(s.init))
@@ -266,15 +304,7 @@ func (s *fragmentStream) readBody(hdr []byte, size int64, add func([]byte) error
 
 // spoolRest writes everything read so far, and the rest of the file, to workPath.
 func (s *fragmentStream) spoolRest(hdr []byte) error {
-	f, err := os.Create(s.workPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := io.Copy(f, io.MultiReader(bytes.NewReader(s.init), bytes.NewReader(hdr), s.src)); err != nil {
-		return err
-	}
-	return f.Close()
+	return saveStream(io.MultiReader(bytes.NewReader(s.init), bytes.NewReader(hdr), s.src), s.workPath)
 }
 
 // flush decrypts the batch and appends it to the output.
