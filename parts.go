@@ -93,7 +93,7 @@ func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []str
 // which it returns. If ready is set, ready[i] is closed once part i is complete;
 // it is never closed for a part that failed.
 func (d *Download) downloadParts(ctx context.Context, cancel context.CancelFunc, parts []part, ready []chan struct{}) error {
-	return d.forEach(ctx, cancel, len(parts), func(i int) error {
+	return d.forEach(ctx, cancel, len(parts), func(ctx context.Context, i int) error {
 		if err := d.downloadPart(ctx, i, parts[i]); err != nil {
 			if len(d.segments) > 0 {
 				err = fmt.Errorf("part %d of %d, %s: %w", i+1, len(parts), parts[i].url, err)

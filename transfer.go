@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +53,42 @@ func newStatusError(msg string, res *http.Response) error {
 	return e
 }
 
+// connectError means that there was no response at all. The server or a proxy may
+// have had enough of connections.
+type connectError struct{ error }
+
+func (e connectError) Unwrap() error { return e.error }
+
+// isRefusal reports whether a request may have failed because there are too many at
+// the same time.
+func isRefusal(err error) bool {
+	var status *statusError
+	if errors.As(err, &status) {
+		return status.code == http.StatusTooManyRequests || status.code == http.StatusServiceUnavailable
+	}
+	return errors.As(err, new(connectError))
+}
+
+// isCertainRefusal reports whether trying again right away makes no sense: we've been
+// told when to come back, or got no answer for a long time.
+func isCertainRefusal(err error) bool {
+	var status *statusError
+	var timeout net.Error
+	return errors.As(err, &status) && status.after > 0 ||
+		errors.Is(err, errStalled) || errors.As(err, &timeout) && timeout.Timeout()
+}
+
+// proxyResponse turns down connections if the proxy does, with the reason.
+func proxyResponse(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
+	switch res.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusProxyAuthRequired:
+		return newStatusError("the proxy wants another user name or password:", res)
+	}
+	return newStatusError("the proxy refused the connection:", res)
+}
+
 // isTransient reports whether the same request may well work next time.
 func isTransient(err error) bool {
 	var (
@@ -81,6 +118,7 @@ func isTransient(err error) bool {
 // in a row without making progress.
 func retry(ctx context.Context, tries int, try func() (progress bool, err error)) error {
 	delay := retryDelay
+	refused := false // the last time
 	for failed := 0; ; {
 		progress, err := try()
 		if err == nil || ctx.Err() != nil || !isTransient(err) {
@@ -88,6 +126,20 @@ func retry(ctx context.Context, tries int, try func() (progress bool, err error)
 		}
 		if progress {
 			failed, delay = 0, retryDelay
+		}
+		// With fewer requests at the same time, this one may work. A single refusal may
+		// have another reason, though.
+		if s := slotsOf(ctx); s != nil && isRefusal(err) {
+			if (refused || isCertainRefusal(err)) && s.refused() {
+				logDebug("Fewer connections", "after", err)
+				if err := s.acquire(ctx, true); err != nil {
+					return err
+				}
+				continue
+			}
+			refused = true
+		} else {
+			refused = false
 		}
 		if failed++; failed >= tries {
 			return err
@@ -121,13 +173,16 @@ func (d *Download) do(ctx context.Context, URL string, header []GotHeader, read 
 		return err
 	}
 	res, err := d.Client.Do(req)
+	stall.Stop()
 	if err == nil {
 		defer res.Body.Close()
-		stall.Stop()
 		err = read(res, &stallReader{res.Body, stall})
 	}
 	if err != nil && context.Cause(ctx) == errStalled {
-		return errStalled
+		err = errStalled
+	}
+	if err != nil && res == nil {
+		err = connectError{err}
 	}
 	return err
 }

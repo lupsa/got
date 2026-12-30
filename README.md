@@ -94,6 +94,13 @@ got --dir /path/to/dir -f urls.txt
 cat urls.txt | got --dir /path/to/dir
 ```
 
+### You can use a proxy:
+```bash
+got --proxy http://user:password@host:8080 https://example.com/file.mp4
+```
+It may also be a `socks5://` one. Without `--proxy`, the variables `HTTPS_PROXY` and `HTTP_PROXY` are used.
+`got` opens more connections as long as that makes the download faster, up to 64, and fewer if the proxy or the server refuses some. To set the most there may be, use `-c`.
+
 ### You can decrypt a CENC-protected file while it downloads:
 ```bash
 got -o video.mp4 -k <KID>:<KEY> https://example.com/encrypted.mp4

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -71,13 +72,18 @@ func main() {
 			},
 			&cli.UintFlag{
 				Name:    "concurrency",
-				Usage:   "Chunks that will be downloaded concurrently.",
+				Usage:   "Chunks that will be downloaded concurrently. By default, got finds out how many are fastest.",
 				Aliases: []string{"c"},
 			},
 			&cli.StringSliceFlag{
 				Name:    "header",
 				Usage:   `Set these HTTP-Headers on the requests. The format has to be: -H "Key: Value"`,
 				Aliases: []string{"H"},
+			},
+			&cli.StringFlag{
+				Name:    "proxy",
+				Usage:   "Use this proxy: http://, https:// or socks5://[user:password@]host:port. By default, HTTPS_PROXY and HTTP_PROXY are used.",
+				Aliases: []string{"x"},
 			},
 			&cli.StringFlag{
 				Name:    "agent",
@@ -137,6 +143,14 @@ func run(ctx context.Context, c *cli.Context, out *screen) error {
 		if err := os.MkdirAll(dir, os.ModePerm); err != nil {
 			return err
 		}
+	}
+
+	if proxy := c.String("proxy"); proxy != "" {
+		u, err := parseProxy(proxy)
+		if err != nil {
+			return err
+		}
+		got.DefaultClient.Transport.(*http.Transport).Proxy = http.ProxyURL(u)
 	}
 
 	// Set default user agent.
@@ -346,6 +360,25 @@ func download(c *cli.Context, g *got.Got, b *batch, url string) (err error) {
 	}
 	b.done(dl)
 	return nil
+}
+
+func parseProxy(proxy string) (*url.URL, error) {
+	if !strings.Contains(proxy, "://") {
+		proxy = "http://" + proxy
+	}
+	u, err := url.Parse(proxy)
+	if err != nil {
+		return nil, errors.New("invalid --proxy") // the error would show the password
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("invalid --proxy: %s:// is not supported", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("invalid --proxy: there is no host")
+	}
+	return u, nil
 }
 
 func getURL(URL string) (string, error) {

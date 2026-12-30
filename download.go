@@ -100,6 +100,8 @@ type (
 		segments []Segment // from Segments or the playlist
 
 		progressStop chan struct{} // ends RunProgress when closed
+
+		autoConcurrency bool // Concurrency is only where to start
 	}
 
 	GotHeader struct {
@@ -256,6 +258,7 @@ func (d *Download) Init() (err error) {
 	// Set concurrency default.
 	if d.Concurrency == 0 {
 		d.Concurrency = getDefaultConcurrency()
+		d.autoConcurrency = true
 	}
 
 	// Reset progress counters in case Download is reused.
@@ -378,7 +381,7 @@ func (d *Download) Start() (err error) {
 	ctx, cancel := context.WithCancel(d.ctx)
 	defer cancel()
 
-	return d.forEach(ctx, cancel, len(d.chunks), func(i int) error {
+	return d.forEach(ctx, cancel, len(d.chunks), func(ctx context.Context, i int) error {
 		return d.DownloadChunk(ctx, d.chunks[i], &OffsetWriter{file, int64(d.chunks[i].Start)})
 	})
 }
@@ -487,28 +490,45 @@ func (d *Download) IsRangeable() bool {
 	return d.info.Rangeable
 }
 
-// forEach calls fn with 0 to n-1, as many at a time as Concurrency allows. The
+// forEach calls fn with 0 to n-1, several at a time: as many as Concurrency says,
+// or fewer if the server refuses some. If nobody has set it, there may be more. The
 // first error calls cancel, and is returned once all calls have ended.
-func (d *Download) forEach(ctx context.Context, cancel context.CancelFunc, n int, fn func(i int) error) error {
+func (d *Download) forEach(ctx context.Context, cancel context.CancelFunc, n int, fn func(ctx context.Context, i int) error) error {
 	var (
 		wg       sync.WaitGroup
-		sem      = make(chan struct{}, d.Concurrency)
 		once     sync.Once
 		firstErr error
 	)
 
+	max := int(d.Concurrency)
+	if d.autoConcurrency {
+		max = maxAutoConnections
+	}
+	s := newSlots(int(d.Concurrency), max)
+	if d.autoConcurrency {
+		tuneCtx, stop := context.WithCancel(ctx)
+		defer wg.Wait()
+		defer stop()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.tune(tuneCtx, s)
+		}()
+	}
+
+	var calls sync.WaitGroup
 	for i := 0; i < n; i++ {
-		sem <- struct{}{}
-		if ctx.Err() != nil {
+		if s.acquire(ctx, false) != nil {
 			break
 		}
-		wg.Add(1)
+		calls.Add(1)
 
 		go func(i int) {
-			defer wg.Done()
-			defer func() { <-sem }()
+			defer calls.Done()
 
-			if err := fn(i); err != nil {
+			err := fn(context.WithValue(ctx, slotsKey{}, s), i)
+			s.release(err == nil)
+			if err != nil {
 				once.Do(func() {
 					firstErr = err
 					// Stop the rest of the requests ASAP.
@@ -518,7 +538,7 @@ func (d *Download) forEach(ctx context.Context, cancel context.CancelFunc, n int
 		}(i)
 	}
 
-	wg.Wait()
+	calls.Wait()
 
 	if firstErr != nil {
 		return firstErr
@@ -585,9 +605,9 @@ func getDefaultConcurrency() uint {
 		c = 64
 	}
 
-	// Set default min concurrency to 4.
-	if c <= 2 {
-		c = 4
+	// Set default min concurrency to 8. It's the network that counts, not the CPU.
+	if c < 8 {
+		c = 8
 	}
 
 	return c
@@ -598,7 +618,11 @@ func (d *Download) defaultChunkSize(totalSize uint64) uint64 {
 	if limit == 0 {
 		limit = max(defaultMaxChunkSize, d.MinChunkSize)
 	}
-	return getDefaultChunkSize(totalSize, d.MinChunkSize, limit, uint64(d.Concurrency)*chunksPerConnection)
+	connections := uint64(d.Concurrency)
+	if d.autoConcurrency { // there may be more later
+		connections = max(connections, maxAutoConnections/2)
+	}
+	return getDefaultChunkSize(totalSize, d.MinChunkSize, limit, connections*chunksPerConnection)
 }
 
 func getDefaultChunkSize(totalSize, min, max, concurrency uint64) uint64 {

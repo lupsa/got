@@ -118,6 +118,25 @@ func TestFit(t *testing.T) {
 	}
 }
 
+func TestParseProxy(t *testing.T) {
+	for in, want := range map[string]string{
+		"localhost:8080":           "http://localhost:8080",
+		"http://u:p@1.2.3.4:80":    "http://u:p@1.2.3.4:80",
+		"socks5://127.0.0.1:1080":  "socks5://127.0.0.1:1080",
+		"ftp://x":                  "",
+		"http://":                  "",
+		"http://u:secret@host:bad": "",
+	} {
+		u, err := parseProxy(in)
+		if (err == nil) != (want != "") || err == nil && u.String() != want {
+			t.Errorf("%s: got %v, %v", in, u, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "secret") {
+			t.Errorf("the password is in %v", err)
+		}
+	}
+}
+
 func TestFormats(t *testing.T) {
 	for _, tc := range []struct{ got, want string }{
 		{clock(5 * time.Second), "0:05"},

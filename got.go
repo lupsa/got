@@ -51,6 +51,8 @@ var DefaultClient = &http.Client{
 
 		// Over HTTP/2 all chunks would share one connection, and its speed.
 		ForceAttemptHTTP2: false,
+
+		OnProxyConnectResponse: proxyResponse,
 	},
 }
 
