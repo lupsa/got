@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 )
 
@@ -16,9 +17,12 @@ import (
 const maxInitSize = 64 << 20
 
 // Fragments are grouped up to this size, so that files made of many tiny
-// fragments don't need one job for each. Flux checks the key in each job, and for
-// some formats, like 5.1 audio, it starts ffmpeg to do so.
+// fragments don't need one job for each.
 var minDecryptBatch = 8 << 20
+
+// The key is checked in the first batch. As it may change later on, Flux takes a
+// quick look at the last batch too, and at one of this many in between.
+const keyCheckInterval = 8
 
 // joinParts downloads parts in parallel and puts them together in order as they
 // arrive, decrypted if there are keys. The result appears at finalPath only once
@@ -28,13 +32,13 @@ func (d *Download) joinParts(ctx context.Context, parts []part, tmpDir, finalPat
 	defer cancel()
 
 	// Start Flux first: if it's missing, say so before downloading anything.
-	var fx *flux
+	var pool *fluxPool
 	if len(d.Keys) > 0 {
 		var err error
-		if fx, err = startFlux(runCtx, d.Keys); err != nil {
+		if pool, err = newFluxPool(runCtx, d.Keys, tmpDir, d.SkipKeyCheck); err != nil {
 			return err
 		}
-		defer fx.close()
+		defer pool.close()
 		defer cancel()
 	}
 
@@ -54,10 +58,13 @@ func (d *Download) joinParts(ctx context.Context, parts []part, tmpDir, finalPat
 		src := &partsReader{ctx: runCtx, parts: parts, ready: ready}
 		defer src.Close()
 		var err error
-		if fx == nil {
+		if pool == nil {
 			err = saveStream(src, outPath)
-		} else if err = decryptStream(src, fx, filepath.Join(tmpDir, "work.mp4"), outPath, &d.decrypted, fetchIndex); err != nil {
-			err = fmt.Errorf("decrypt: %w", err)
+		} else {
+			s := &fragmentStream{src: src, pool: pool, cancel: cancel, done: &d.decrypted, fetchIndex: fetchIndex}
+			if err = s.decrypt(filepath.Join(tmpDir, "whole.mp4"), outPath); err != nil {
+				err = fmt.Errorf("decrypt: %w", err)
+			}
 		}
 		if err != nil {
 			cancel() // stop downloading right away
@@ -145,42 +152,85 @@ func (r *partsReader) Close() error {
 	return os.Remove(name)
 }
 
-// decryptStream reads an encrypted file from src and writes the decrypted one to
+// decrypt reads an encrypted file from s.src and writes the decrypted one to
 // outPath.
 //
 // An MP4 is decrypted piece by piece while it is being read. If it is fragmented,
 // it comes out with the same size and layout, so its segment index stays valid. Any
-// other file can only be decrypted once all of it is there.
-//
-// done counts the decrypted bytes. fetchIndex gets the moov box that starts at or
-// after a position in the file ahead of time, and is nil if that isn't possible.
-func decryptStream(src io.Reader, fx *flux, workPath, outPath string, done *uint64, fetchIndex func(at int64) ([]byte, int64)) error {
-	s := &fragmentStream{src: src, fx: fx, workPath: workPath, done: done, fetchIndex: fetchIndex}
-
+// other file can only be decrypted once all of it is there, at wholePath.
+func (s *fragmentStream) decrypt(wholePath, outPath string) error {
 	out, err := os.Create(outPath)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
-	s.out = out
+	s.out, s.wholePath, s.batch = out, wholePath, newBatch()
 
 	decrypted, err := s.run()
+	// A failed job stops everything else, so its error is the one that matters.
+	s.jobs.Wait()
+	if jobErr := s.failed(); jobErr != nil {
+		return jobErr
+	}
 	if err != nil {
 		return err
 	}
 	if err := out.Close(); err != nil {
 		return err
 	}
-	if !decrypted {
-		// Flux doesn't tell how far it is, but its output grows along the way.
-		stop := watchSize(outPath, done)
-		err := fx.decryptFile(workPath, outPath)
-		stop()
-		if err != nil {
-			return err
-		}
+	if decrypted {
+		return nil
 	}
-	return os.Remove(workPath)
+
+	w, err := s.pool.get()
+	if err != nil {
+		return err
+	}
+	defer s.pool.put(w)
+	// Flux doesn't tell how far it is, but its output grows along the way.
+	defer watchSize(outPath, s.done)()
+	return w.decryptFile(wholePath, outPath, s.pool.check(fullCheck))
+}
+
+// start runs a job once there is a free Flux daemon for it. If the job fails, the
+// error is returned by failed from then on.
+func (s *fragmentStream) start(job func(w *fluxWorker) error) error {
+	if err := s.failed(); err != nil {
+		return err
+	}
+	w, err := s.pool.get()
+	if err != nil {
+		return err
+	}
+	s.jobs.Add(1)
+	go func() {
+		defer s.jobs.Done()
+		defer s.pool.put(w)
+		if err := job(w); err != nil {
+			s.mu.Lock()
+			if s.err == nil {
+				s.err = err
+			}
+			s.mu.Unlock()
+			s.cancel()
+		}
+	}()
+	return nil
+}
+
+func (s *fragmentStream) failed() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+// batchPool reuses the buffers for batches, as each job needs its own.
+var batchPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func newBatch() *bytes.Buffer {
+	b := batchPool.Get().(*bytes.Buffer)
+	b.Reset()
+	return b
 }
 
 // saveStream writes src to a new file.
@@ -197,26 +247,34 @@ func saveStream(src io.Reader, path string) error {
 }
 
 type fragmentStream struct {
-	src      io.Reader
-	fx       *flux
-	workPath string
-	out      *os.File
-	done     *uint64 // decrypted bytes
+	src    io.Reader
+	pool   *fluxPool
+	cancel context.CancelFunc // stops src, after a job has failed
+	done   *uint64            // counts the decrypted bytes
 
+	// fetchIndex gets the moov box that starts at or after a position in the file
+	// ahead of time. It is nil if that isn't possible.
 	fetchIndex func(at int64) ([]byte, int64)
 
+	out       *os.File
+	wholePath string
+
+	jobs sync.WaitGroup
+	mu   sync.Mutex
+	err  error // of the first job that failed
+
 	init    []byte // everything before the first fragment, still encrypted
-	batch   bytes.Buffer
+	batch   *bytes.Buffer
 	batchAt int64 // offset of the batch in the file
 	moovAt  int   // where the moov box, which has the track info, is in init
 	moovEnd int
-	wrote   bool // the clear init has been written to out
+	batches int  // that have been passed to Flux
 	hasMoof bool // the batch holds at least one fragment
 	hasMdat bool // the last fragment in the batch has its data
 }
 
 // run reports false if the file can't be decrypted piece by piece. All of it is then in
-// workPath, still encrypted.
+// wholePath, still encrypted.
 func (s *fragmentStream) run() (bool, error) {
 	fragmented := false
 
@@ -267,9 +325,9 @@ func (s *fragmentStream) run() (bool, error) {
 		}
 
 		// Anything but more media data starts something new, so what we have is
-		// complete.
-		if typ != "mdat" && s.hasMdat && s.batch.Len() >= minDecryptBatch {
-			if err := s.flush(); err != nil {
+		// complete. An mfra box ends the file, and stays with the last batch.
+		if typ != "mdat" && typ != "mfra" && s.hasMdat && s.batch.Len() >= minDecryptBatch {
+			if err := s.flush(false); err != nil {
 				return false, err
 			}
 		}
@@ -291,7 +349,7 @@ func (s *fragmentStream) run() (bool, error) {
 	if !fragmented {
 		return false, s.spoolRest(nil)
 	}
-	return true, s.flush()
+	return true, s.flush(true)
 }
 
 // readBody passes a box, header included, to add. A size below 0 means that the
@@ -328,78 +386,112 @@ func (s *fragmentStream) readBody(hdr []byte, size int64, add func([]byte) error
 	return nil
 }
 
-// spoolRest writes everything read so far, and the rest of the file, to workPath.
+// spoolRest writes everything read so far, and the rest of the file, to wholePath.
 func (s *fragmentStream) spoolRest(hdr []byte) error {
-	return saveStream(io.MultiReader(bytes.NewReader(s.init), bytes.NewReader(hdr), s.src), s.workPath)
+	return saveStream(io.MultiReader(bytes.NewReader(s.init), bytes.NewReader(hdr), s.src), s.wholePath)
 }
 
-// flush decrypts the batch and appends it to the output.
-func (s *fragmentStream) flush() error {
-	n := int64(s.batch.Len())
-	if n == 0 {
+// flush decrypts the batch and writes it to its place in the output.
+func (s *fragmentStream) flush(last bool) error {
+	batch, at := s.batch, s.batchAt
+	if batch.Len() == 0 {
 		return nil
 	}
+	encrypted := s.hasMoof
+	s.batch = newBatch()
+	s.batchAt += int64(batch.Len())
+	s.hasMoof, s.hasMdat = false, false
 
-	if s.hasMoof {
-		if err := s.decryptBatch(); err != nil {
-			return err
-		}
-	} else if _, err := s.out.Write(s.batch.Bytes()); err != nil { // e.g. a trailing mfra
-		return err
+	if !encrypted { // e.g. a trailing mfra
+		return s.write(batch, at)
 	}
 
-	atomic.AddUint64(s.done, uint64(n))
-	s.batchAt += n
-	s.batch.Reset()
-	s.hasMoof, s.hasMdat = false, false
-	return nil
+	first := s.batches == 0
+	check := noCheck
+	if first {
+		check = fullCheck
+	} else if last || s.batches%keyCheckInterval == 0 {
+		check = quickCheck
+	}
+	check = s.pool.check(check)
+	s.batches++
+	if err := s.start(func(w *fluxWorker) error { return s.decryptBatch(w, batch, at, first, check) }); err != nil {
+		return err
+	}
+	if first { // don't go on with a wrong key
+		s.jobs.Wait()
+	}
+	return s.failed()
 }
 
-func (s *fragmentStream) decryptBatch() error {
+// write writes a batch that is clear.
+func (s *fragmentStream) write(batch *bytes.Buffer, at int64) error {
+	n, err := s.out.WriteAt(batch.Bytes(), at)
+	atomic.AddUint64(s.done, uint64(n))
+	batchPool.Put(batch)
+	return err
+}
+
+// decryptBatch decrypts whole fragments that are at a position in the file. The
+// first batch also brings the clear init segment.
+func (s *fragmentStream) decryptBatch(w *fluxWorker, batch *bytes.Buffer, at int64, first bool, check keyCheck) error {
 	// The work file is the init segment followed by the batch.
-	f, err := os.Create(s.workPath)
-	if err != nil {
+	by := int64(len(s.init)) - at
+	shiftOffsets(batch.Bytes(), by)
+	if err := writeFile(w.workPath, s.init, batch.Bytes()); err != nil {
 		return err
 	}
-	defer f.Close()
-
-	if _, err := f.Write(s.init); err != nil {
+	if err := w.decryptInPlace(w.workPath, check); err != nil {
 		return err
 	}
-	at := int64(len(s.init))
-	shiftOffsets(s.batch.Bytes(), at-s.batchAt)
-	if _, err := f.Write(s.batch.Bytes()); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	if err := s.fx.decryptInPlace(s.workPath); err != nil {
-		return err
-	}
-
-	f, err = os.Open(s.workPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	if !s.wrote {
-		if _, err := io.CopyN(s.out, f, at); err != nil {
+	if first {
+		init := make([]byte, len(s.init))
+		if err := readFileAt(w.workPath, init, 0); err != nil {
 			return err
 		}
-		s.wrote = true
-		atomic.AddUint64(s.done, uint64(at))
+		if _, err := s.out.WriteAt(init, 0); err != nil {
+			return err
+		}
+		atomic.AddUint64(s.done, uint64(len(init)))
 	}
-	if _, err := f.Seek(at, io.SeekStart); err != nil {
+	if err := readFileAt(w.workPath, batch.Bytes(), int64(len(s.init))); err != nil {
 		return err
 	}
-	if _, err := io.ReadFull(f, s.batch.Bytes()); err != nil {
+	shiftOffsets(batch.Bytes(), -by)
+	return s.write(batch, at)
+}
+
+// writeFile makes a file that consists of the parts. An existing one is written
+// over rather than emptied first, which saves the system from freeing the space and
+// allocating it again.
+func writeFile(path string, parts ...[]byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o666)
+	if err != nil {
 		return err
 	}
-	shiftOffsets(s.batch.Bytes(), s.batchAt-at)
-	_, err = s.out.Write(s.batch.Bytes())
+	defer f.Close()
+	size := int64(0)
+	for _, b := range parts {
+		n, err := f.Write(b)
+		if err != nil {
+			return err
+		}
+		size += int64(n)
+	}
+	if err := f.Truncate(size); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// readFileAt fills b from a position in the file on.
+func readFileAt(path string, b []byte, at int64) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.ReadFull(io.NewSectionReader(f, at, int64(len(b))), b)
 	return err
 }
 

@@ -90,6 +90,10 @@ func main() {
 				Aliases: []string{"k"},
 			},
 			&cli.BoolFlag{
+				Name:  "skip-key-check",
+				Usage: "Don't check if the key is right. With a wrong one, you get a broken file instead of an error.",
+			},
+			&cli.BoolFlag{
 				Name:  "parts",
 				Usage: "Download into a temp directory as init + media chunks (N_m3u8DL-RE style)",
 			},
@@ -307,13 +311,14 @@ func join(c *cli.Context, g *got.Got, b *batch, stdin os.FileInfo) error {
 
 func newDownload(c *cli.Context) *got.Download {
 	return &got.Download{
-		Dir:         c.String("dir"),
-		Dest:        c.String("output"),
-		Header:      HeaderSlice,
-		Keys:        KeySlice,
-		Interval:    150,
-		ChunkSize:   c.Uint64("size"),
-		Concurrency: c.Uint("concurrency"),
+		Dir:          c.String("dir"),
+		Dest:         c.String("output"),
+		Header:       HeaderSlice,
+		Keys:         KeySlice,
+		SkipKeyCheck: c.Bool("skip-key-check"),
+		Interval:     150,
+		ChunkSize:    c.Uint64("size"),
+		Concurrency:  c.Uint("concurrency"),
 	}
 }
 

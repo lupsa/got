@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -51,8 +53,19 @@ type fluxJob struct {
 	InPlace bool     `json:"in_place,omitempty"`
 	Keys    []string `json:"keys"`
 
-	SkipKeyCheck bool `json:"skip_key_sanity_check,omitempty"`
+	SkipKeyCheck bool   `json:"skip_key_sanity_check,omitempty"`
+	FFmpegPath   string `json:"ffmpeg_path,omitempty"`
 }
+
+// keyCheck says how to find out if a key is wrong. Decryption itself can't tell, and
+// would only return garbage.
+type keyCheck int
+
+const (
+	noCheck    keyCheck = iota
+	quickCheck          // what Flux can check by itself, which is most formats
+	fullCheck           // start ffmpeg for the others, like 5.1 audio, which takes a while
+)
 
 // startFlux starts the daemon. Keys are sent over stdin, so they don't show up
 // in the process list.
@@ -87,14 +100,12 @@ func startFlux(ctx context.Context, keys []*RawKeys) (*flux, error) {
 }
 
 // decryptInPlace decrypts a fragmented MP4 without changing its size or layout.
-func (f *flux) decryptInPlace(path string) error {
-	return f.do(fluxJob{Input: path, InPlace: true})
-}
-
-// decryptPiece is like decryptInPlace. The key check can be left out if it has been
-// done before for all tracks.
-func (f *flux) decryptPiece(path string, checked bool) error {
-	return f.do(fluxJob{Input: path, InPlace: true, SkipKeyCheck: checked})
+func (f *flux) decryptInPlace(path string, check keyCheck) error {
+	job := fluxJob{Input: path, InPlace: true, SkipKeyCheck: check == noCheck}
+	if check == quickCheck {
+		job.FFmpegPath = path + ".none" // Flux goes without if there is no such file
+	}
+	return f.do(job)
 }
 
 // sharedKID reports whether there are several keys with the same ID.
@@ -112,8 +123,8 @@ func (f *flux) sharedKID() bool {
 }
 
 // decryptFile decrypts a whole file of any kind that Flux supports.
-func (f *flux) decryptFile(in, out string) error {
-	return f.do(fluxJob{Input: in, Output: out})
+func (f *flux) decryptFile(in, out string, check keyCheck) error {
+	return f.do(fluxJob{Input: in, Output: out, SkipKeyCheck: check == noCheck})
 }
 
 func (f *flux) do(job fluxJob) error {
@@ -156,6 +167,87 @@ func (f *flux) died(err error) error {
 func (f *flux) close() {
 	_ = f.stdin.Close()
 	_ = f.cmd.Wait()
+}
+
+// fluxPool runs several daemons, to decrypt pieces of a file at the same time.
+type fluxPool struct {
+	ctx  context.Context
+	keys []*RawKeys
+	dir  string // for work files
+	skip bool   // never check the keys
+	all  []*fluxWorker
+	free chan *fluxWorker
+}
+
+type fluxWorker struct {
+	*flux
+	workPath string
+}
+
+// maxFluxWorkers is how many daemons there may be. Each one uses several threads.
+func maxFluxWorkers() int { return min(max(runtime.NumCPU(), 2), 8) }
+
+// newFluxPool starts one daemon. Others follow if they are needed.
+func newFluxPool(ctx context.Context, keys []*RawKeys, dir string, skipCheck bool) (*fluxPool, error) {
+	p := &fluxPool{ctx: ctx, keys: keys, dir: dir, skip: skipCheck, free: make(chan *fluxWorker, maxFluxWorkers())}
+	w, err := p.start()
+	if err != nil {
+		return nil, err
+	}
+	p.put(w)
+	return p, nil
+}
+
+func (p *fluxPool) start() (*fluxWorker, error) {
+	f, err := startFlux(p.ctx, p.keys)
+	if err != nil {
+		return nil, err
+	}
+	w := &fluxWorker{f, filepath.Join(p.dir, fmt.Sprintf("work%d.mp4", len(p.all)))}
+	p.all = append(p.all, w)
+	return w, nil
+}
+
+// get returns a daemon that has nothing to do, and waits for one if it has to. It
+// must not be called by several goroutines at once.
+func (p *fluxPool) get() (*fluxWorker, error) {
+	select {
+	case w := <-p.free:
+		return w, nil
+	default:
+	}
+	if len(p.all) < cap(p.free) {
+		return p.start()
+	}
+	select {
+	case w := <-p.free:
+		return w, nil
+	case <-p.ctx.Done():
+		return nil, p.ctx.Err()
+	}
+}
+
+func (p *fluxPool) put(w *fluxWorker) { p.free <- w }
+
+// check returns how to check the keys, given how it would be done by default.
+func (p *fluxPool) check(c keyCheck) keyCheck {
+	switch {
+	case p.sharedKID(): // the check is what finds the right key among several
+		return fullCheck
+	case p.skip:
+		return noCheck
+	}
+	return c
+}
+
+// sharedKID reports whether there are several keys with the same ID.
+func (p *fluxPool) sharedKID() bool { return p.all[0].sharedKID() }
+
+// close ends all daemons.
+func (p *fluxPool) close() {
+	for _, w := range p.all {
+		w.close()
+	}
 }
 
 // tailBuffer keeps the last few KiB written to it.

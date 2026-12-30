@@ -101,6 +101,8 @@ got -o video.mp4 -k <KID>:<KEY> https://example.com/encrypted.mp4
 This needs [Flux](https://github.com/AstraeLabs/Flux) in your `PATH`, or its location in `FLUX_PATH`. Repeat `-k` for more keys.
 MP4 files are decrypted as they arrive, whether they are fragmented (DASH, CMAF) or not, so there is no second wait after the download. The few that Flux needs all of, like those that change keys along the way, are decrypted once the download ends.
 
+A wrong key is noticed right at the start. `--skip-key-check` turns that off, and saves a moment for formats that need `ffmpeg` for it. With a wrong key, you then get a broken file instead of an error.
+
 ### If the file is already split into parts, you get one decrypted file too:
 ```bash
 # From an HLS playlist

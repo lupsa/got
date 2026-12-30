@@ -37,6 +37,18 @@ func fakeFluxMain(mode string) {
 	for in.Scan() {
 		var job fluxJob
 		err := json.Unmarshal(in.Bytes(), &job)
+		if path := os.Getenv("GOT_FAKE_FLUX_LOG"); path != "" {
+			f, _ := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+			switch {
+			case job.SkipKeyCheck:
+				fmt.Fprintln(f, "none")
+			case job.FFmpegPath != "":
+				fmt.Fprintln(f, "quick")
+			default:
+				fmt.Fprintln(f, "full")
+			}
+			f.Close()
+		}
 		if err == nil && mode == "reject" {
 			err = errors.New("wrong key")
 		}
@@ -85,6 +97,9 @@ func fakeDecrypt(job fluxJob) error {
 			}
 		case "mdat":
 			invert(body)
+			if bytes.Contains(body, []byte("POISON")) {
+				return errors.New("bad batch")
+			}
 		}
 		at += size
 	}

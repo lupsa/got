@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"sync/atomic"
 )
@@ -571,10 +570,10 @@ type sampleStream struct {
 	*fragmentStream
 	idx *mp4Index
 
-	head  []byte // all that comes before the media in the output
-	pos   int64  // of src in the file
-	skip  Range  // of the file, which isn't part of the output
-	batch bytes.Buffer
+	head  []byte   // all that comes before the media in the output
+	pos   int64    // of src in the file
+	skip  Range    // of the file, which isn't part of the output
+	outAt int64    // where the batch goes in the output
 	in    []placed // the encrypted pieces in batch
 }
 
@@ -582,7 +581,7 @@ type sampleStream struct {
 // this header and size.
 func (s *fragmentStream) newSampleStream(hdr []byte, size int64) (*sampleStream, error) {
 	// Which one of several keys is right can change along the way.
-	if s.fx.sharedKID() {
+	if s.pool.sharedKID() {
 		return nil, errIndex
 	}
 
@@ -630,9 +629,10 @@ func (s *fragmentStream) newSampleStream(hdr []byte, size int64) (*sampleStream,
 
 // run writes the decrypted file to s.out.
 func (s *sampleStream) run(hdr []byte) error {
-	if _, err := s.out.Write(s.head); err != nil {
+	if _, err := s.out.WriteAt(s.head, 0); err != nil {
 		return err
 	}
+	s.outAt = int64(len(s.head))
 	atomic.AddUint64(s.done, uint64(s.pos))
 	s.batch.Write(hdr)
 	s.pos += int64(len(hdr))
@@ -666,7 +666,7 @@ func (s *sampleStream) run(hdr []byte) error {
 	if err := s.flush(); err != nil {
 		return err
 	}
-	n, err := io.Copy(s.out, s.src)
+	n, err := io.Copy(&OffsetWriter{s.out, s.outAt}, s.src)
 	atomic.AddUint64(s.done, uint64(n))
 	return err
 }
@@ -689,7 +689,7 @@ func (s *sampleStream) copy(n int64) error {
 }
 
 func (s *sampleStream) read(n int64) error {
-	m, err := io.CopyN(&s.batch, s.src, n)
+	m, err := io.CopyN(s.batch, s.src, n)
 	s.pos += m
 	return truncated(err)
 }
@@ -701,55 +701,42 @@ func truncated(err error) error {
 	return err
 }
 
-// flush decrypts the batch and appends it to the output.
+// flush decrypts the batch and writes it to its place in the output.
 func (s *sampleStream) flush() error {
-	if len(s.in) > 0 {
-		fragment := makeFragment(s.in, s.batch.Len())
-		if err := writeFile(s.workPath, s.idx.init, fragment, s.batch.Bytes()); err != nil {
-			return err
-		}
-		// A track has one key. Checking it again later could fail, as there may be no
-		// sample to start decoding from.
-		checked := true
-		for _, p := range s.in {
-			checked = checked && p.track.checked
-		}
-		if err := s.fx.decryptPiece(s.workPath, checked); err != nil {
-			return err
-		}
-		for _, p := range s.in {
+	batch, in, at := s.batch, s.in, s.outAt
+	s.batch, s.in = newBatch(), nil
+	s.outAt += int64(batch.Len())
+	if len(in) == 0 {
+		return s.write(batch, at)
+	}
+
+	// A track has one key. Checking it again later could fail, as there may be no
+	// sample to start decoding from.
+	check := noCheck
+	for _, p := range in {
+		if !p.track.checked {
+			check = fullCheck
 			p.track.checked = true
 		}
-
-		f, err := os.Open(s.workPath)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		media := io.NewSectionReader(f, int64(len(s.idx.init)+len(fragment)), int64(s.batch.Len()))
-		if _, err := io.ReadFull(media, s.batch.Bytes()); err != nil {
-			return err
-		}
 	}
-	if _, err := s.out.Write(s.batch.Bytes()); err != nil {
+	check = s.pool.check(check)
+	if err := s.start(func(w *fluxWorker) error {
+		fragment := makeFragment(in, batch.Len())
+		if err := writeFile(w.workPath, s.idx.init, fragment, batch.Bytes()); err != nil {
+			return err
+		}
+		if err := w.decryptInPlace(w.workPath, check); err != nil {
+			return err
+		}
+		if err := readFileAt(w.workPath, batch.Bytes(), int64(len(s.idx.init)+len(fragment))); err != nil {
+			return err
+		}
+		return s.write(batch, at)
+	}); err != nil {
 		return err
 	}
-	atomic.AddUint64(s.done, uint64(s.batch.Len()))
-	s.batch.Reset()
-	s.in = s.in[:0]
-	return nil
-}
-
-func writeFile(path string, parts ...[]byte) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
+	if check != noCheck { // don't go on with a wrong key
+		s.jobs.Wait()
 	}
-	defer f.Close()
-	for _, b := range parts {
-		if _, err := f.Write(b); err != nil {
-			return err
-		}
-	}
-	return f.Close()
+	return s.failed()
 }

@@ -85,6 +85,10 @@ type (
 
 		Keys []*RawKeys
 
+		// SkipKeyCheck saves the moment it takes to find out if a key is wrong. With a
+		// wrong key, the file is then garbage, without an error.
+		SkipKeyCheck bool
+
 		// Segments are the parts of the file, in order, if it is stored in pieces.
 		// They are downloaded instead of URL, and joined into one file.
 		Segments []Segment
