@@ -11,14 +11,13 @@ import (
 	"path/filepath"
 )
 
-const (
-	// Fragments are grouped up to this size, so that files made of many tiny
-	// fragments don't need one job for each.
-	minDecryptBatch = 1 << 20
+// A real init segment is far smaller. This only guards against bad input.
+const maxInitSize = 64 << 20
 
-	// A real init segment is far smaller. This only guards against bad input.
-	maxInitSize = 64 << 20
-)
+// Fragments are grouped up to this size, so that files made of many tiny
+// fragments don't need one job for each. Flux checks the key in each job, and for
+// some formats, like 5.1 audio, it starts ffmpeg to do so.
+var minDecryptBatch = 8 << 20
 
 // joinParts downloads parts in parallel and puts them together in order as they
 // arrive, decrypted if there are keys. The result appears at finalPath only once
@@ -197,7 +196,6 @@ type fragmentStream struct {
 	wrote   bool  // the clear init has been written to out
 	hasMoof bool  // the batch holds at least one fragment
 	hasMdat bool  // the last fragment in the batch has its data
-	absBase bool  // a fragment in the batch refers to absolute file offsets
 }
 
 // run reports false if the file isn't a fragmented MP4. All of it is then in
@@ -246,7 +244,6 @@ func (s *fragmentStream) run() (bool, error) {
 			}
 		}
 
-		start := s.batch.Len()
 		if err := s.readBody(hdr, size, func(b []byte) error {
 			s.batch.Write(b)
 			return nil
@@ -256,7 +253,6 @@ func (s *fragmentStream) run() (bool, error) {
 		switch typ {
 		case "moof":
 			s.hasMoof, s.hasMdat = true, false
-			s.absBase = s.absBase || usesAbsoluteOffsets(s.batch.Bytes()[start+len(hdr):])
 		case "mdat":
 			s.hasMdat = true
 		}
@@ -324,7 +320,7 @@ func (s *fragmentStream) flush() error {
 
 	s.batchAt += n
 	s.batch.Reset()
-	s.hasMoof, s.hasMdat, s.absBase = false, false, false
+	s.hasMoof, s.hasMdat = false, false
 	return nil
 }
 
@@ -340,17 +336,7 @@ func (s *fragmentStream) decryptBatch() error {
 		return err
 	}
 	at := int64(len(s.init))
-	if gap := s.batchAt - at; s.absBase && gap > 0 {
-		// Keep the batch where it was in the file, behind an empty box that is
-		// a hole on most file systems.
-		if _, err := f.Write(freeBoxHeader(gap)); err != nil {
-			return err
-		}
-		at = s.batchAt
-		if _, err := f.Seek(at, io.SeekStart); err != nil {
-			return err
-		}
-	}
+	shiftOffsets(s.batch.Bytes(), at-s.batchAt)
 	if _, err := f.Write(s.batch.Bytes()); err != nil {
 		return err
 	}
@@ -369,7 +355,7 @@ func (s *fragmentStream) decryptBatch() error {
 	defer f.Close()
 
 	if !s.wrote {
-		if _, err := io.CopyN(s.out, f, int64(len(s.init))); err != nil {
+		if _, err := io.CopyN(s.out, f, at); err != nil {
 			return err
 		}
 		s.wrote = true
@@ -377,7 +363,11 @@ func (s *fragmentStream) decryptBatch() error {
 	if _, err := f.Seek(at, io.SeekStart); err != nil {
 		return err
 	}
-	_, err = io.CopyN(s.out, f, int64(s.batch.Len()))
+	if _, err := io.ReadFull(f, s.batch.Bytes()); err != nil {
+		return err
+	}
+	shiftOffsets(s.batch.Bytes(), s.batchAt-at)
+	_, err = s.out.Write(s.batch.Bytes())
 	return err
 }
 
@@ -420,39 +410,45 @@ func isLeadingBox(typ string) bool {
 	return false
 }
 
-// usesAbsoluteOffsets reports whether a track fragment in a moof payload has an
-// explicit base data offset, which counts from the start of the file.
-func usesAbsoluteOffsets(moof []byte) bool {
-	found := false
-	eachBox(moof, func(typ string, traf []byte) {
-		if typ != "traf" {
+// shiftOffsets adjusts fragments for being moved by a number of bytes. Most count
+// offsets from their own start, but some from the start of the file.
+func shiftOffsets(b []byte, by int64) {
+	if by == 0 {
+		return
+	}
+	eachBox(b, func(typ string, moof []byte) {
+		if typ != "moof" {
 			return
 		}
-		eachBox(traf, func(typ string, tfhd []byte) {
-			if typ == "tfhd" && len(tfhd) >= 4 && tfhd[3]&1 != 0 {
-				found = true
+		eachBox(moof, func(typ string, traf []byte) {
+			if typ != "traf" {
+				return
 			}
+			eachBox(traf, func(typ string, tfhd []byte) {
+				// Flags, track ID, and the base data offset if flag 1 is set.
+				if typ == "tfhd" && len(tfhd) >= 16 && tfhd[3]&1 != 0 {
+					base := binary.BigEndian.Uint64(tfhd[8:])
+					binary.BigEndian.PutUint64(tfhd[8:], base+uint64(by))
+				}
+			})
 		})
 	})
-	return found
 }
 
+// eachBox calls fn for each box in b, up to the first one that is cut off.
 func eachBox(b []byte, fn func(typ string, payload []byte)) {
 	for len(b) >= 8 {
-		size := uint64(binary.BigEndian.Uint32(b))
-		if size < 8 || size > uint64(len(b)) {
+		start, size := uint64(8), uint64(binary.BigEndian.Uint32(b))
+		switch {
+		case size == 0:
+			size = uint64(len(b))
+		case size == 1 && len(b) >= 16:
+			start, size = 16, binary.BigEndian.Uint64(b[8:])
+		}
+		if size < start || size > uint64(len(b)) {
 			return
 		}
-		fn(string(b[4:8]), b[8:size])
+		fn(string(b[4:8]), b[start:size])
 		b = b[size:]
 	}
-}
-
-// freeBoxHeader returns the header of an empty box that is size bytes long.
-func freeBoxHeader(size int64) []byte {
-	if size <= 1<<32-1 {
-		return append(binary.BigEndian.AppendUint32(nil, uint32(size)), "free"...)
-	}
-	b := append(binary.BigEndian.AppendUint32(nil, 1), "free"...)
-	return binary.BigEndian.AppendUint64(b, uint64(size))
 }

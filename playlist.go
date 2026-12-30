@@ -27,31 +27,43 @@ func isPlaylistURL(URL string) bool {
 	return err == nil && strings.EqualFold(path.Ext(u.Path), ".m3u8")
 }
 
+// segmentsSize adds up the byte ranges, and reports whether that is all of it.
+func segmentsSize(segments []Segment) (size uint64, all bool) {
+	all = true
+	for _, s := range segments {
+		if s.Range == nil {
+			all = false
+			continue
+		}
+		size += uint64(s.Range.End - s.Range.Start + 1)
+	}
+	return size, all
+}
+
 // fetchPlaylist downloads the playlist at d.URL and returns the parts it lists.
 func (d *Download) fetchPlaylist() ([]Segment, error) {
-	req, err := NewRequest(d.ctx, "GET", d.URL, d.Header)
-	if err != nil {
-		return nil, err
+	var (
+		b    []byte
+		base *url.URL
+	)
+	err := retry(d.ctx, probeTries, func() (bool, error) {
+		return false, d.do(d.ctx, d.URL, d.Header, func(res *http.Response, body io.Reader) (err error) {
+			if res.StatusCode != http.StatusOK {
+				return newStatusError("response status code is not ok:", res)
+			}
+			base = res.Request.URL // where it was found, after any redirect
+			b, err = io.ReadAll(io.LimitReader(body, maxPlaylistSize+1))
+			return err
+		})
+	})
+	if err == nil && len(b) > maxPlaylistSize {
+		err = fmt.Errorf("it is larger than %d MiB", maxPlaylistSize>>20)
 	}
-	res, err := d.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("playlist: response status code is not ok: %d", res.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(res.Body, maxPlaylistSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("playlist: %w", err)
 	}
-	if len(b) > maxPlaylistSize {
-		return nil, fmt.Errorf("playlist is larger than %d MiB", maxPlaylistSize>>20)
-	}
 
-	// Links are relative to where the playlist was found, after any redirect.
-	segments, err := parsePlaylist(string(b), res.Request.URL)
+	segments, err := parsePlaylist(string(b), base)
 	if err != nil {
 		return nil, fmt.Errorf("playlist: %w", err)
 	}

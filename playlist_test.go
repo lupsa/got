@@ -107,7 +107,7 @@ func splitFile(b []byte, n int) [][]byte {
 	for i := 1; i < n; i++ {
 		end := at
 		for j := 0; j < fragments/n; j++ {
-			end += 8 + bytes.Index(b[end+8:], []byte("moof"))
+			end += 4 + bytes.Index(b[end+8:], []byte("moof"))
 		}
 		out = append(out, b[at:end])
 		at = end

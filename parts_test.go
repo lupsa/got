@@ -24,6 +24,8 @@ func init() {
 		fakeFluxMain(mode)
 		os.Exit(0)
 	}
+	retryDelay = time.Millisecond
+	minDecryptBatch = 1 << 20
 }
 
 func fakeFluxMain(mode string) {
@@ -61,15 +63,18 @@ func fakeDecrypt(job fluxJob) error {
 	if !job.InPlace {
 		return os.WriteFile(job.Output, append([]byte("whole:"), b...), 0644)
 	}
+	if bytes.Index(b, []byte("moof")) > 64<<20 {
+		return errors.New("init section is too large") // like the real one
+	}
 	for at := 0; at < len(b); {
 		size := int(binary.BigEndian.Uint32(b[at:]))
 		body := b[at+8 : at+size]
 		switch string(b[at+4 : at+8]) {
 		case "moof":
-			// Fragments made by fragment(abs=true) carry their own offset.
-			if usesAbsoluteOffsets(body) {
-				if want := int(binary.BigEndian.Uint64(body[len(body)-8:])); want != at {
-					return fmt.Errorf("fragment is at %d, belongs at %d", at, want)
+			// Made by fragmentedFile(abs=true): the fragment carries its own offset.
+			if tfhd := body[16:]; tfhd[3] == 1 {
+				if want := int(binary.BigEndian.Uint64(tfhd[8:])); want != at {
+					return fmt.Errorf("fragment is at %d, but says %d", at, want)
 				}
 			}
 		case "mdat":
@@ -209,6 +214,7 @@ func TestDecrypt_Fragmented(t *testing.T) {
 		{"small fragments", 200, 900, false, 3001},
 		{"several batches", 6, 700_000, false, 100_003},
 		{"absolute offsets", 6, 700_000, true, 100_003},
+		{"absolute offsets, large", 4, 25_000_000, true, 5_000_000},
 		{"one chunk", 3, 5000, false, 1 << 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

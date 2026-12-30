@@ -3,6 +3,7 @@ package got
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,12 +11,27 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	// How much of the file the first request asks for. This covers all that comes
+	// before the media in most fragmented MP4 files.
+	probeSize = 64 << 10
+
+	// An index of a day in one-second segments is smaller than this.
+	maxSidxSize = 4 << 20
+
+	// Each connection gets several chunks, so that at the end, the fast ones can
+	// take over work from the slow ones.
+	chunksPerConnection = 4
+
+	// Above this, larger chunks don't save time.
+	defaultMaxChunkSize = 16 << 20
 )
 
 // Reuse large copy buffers across goroutines to reduce allocations/GC.
@@ -72,6 +88,8 @@ type (
 		Playlist bool
 
 		segments []Segment // from Segments or the playlist
+
+		progressStop chan struct{} // ends RunProgress when closed
 	}
 
 	GotHeader struct {
@@ -85,243 +103,127 @@ type (
 	}
 )
 
-// makeAlignedChunks builds chunk ranges that never split any init/media segment range.
-//
-// We use the first parsed sidx's ranges. In typical DASH/CMAF flows this is sufficient
-// because audio/video segments are often aligned; if they aren't, prefer a manifest-based
-// segment list.
-func makeAlignedChunks(totalSize, targetChunkSize uint64, sidxAll []*SidxRanges) []*Chunk {
-	if totalSize == 0 {
-		return nil
-	}
-	if targetChunkSize == 0 || targetChunkSize >= totalSize {
-		c := new(Chunk)
-		c.Start = 0
-		c.End = totalSize - 1
-		return []*Chunk{c}
-	}
-	if len(sidxAll) == 0 || sidxAll[0] == nil {
-		return nil
-	}
-
-	sidx := sidxAll[0]
-	units := make([]Range, 0, 1+len(sidx.Segments))
-	units = append(units, sidx.Init)
-	units = append(units, sidx.Segments...)
-	if len(units) == 0 {
-		return nil
-	}
-
-	// Sort + sanitize.
-	sort.Slice(units, func(i, j int) bool { return units[i].Start < units[j].Start })
-	sanitized := make([]Range, 0, len(units)+1)
-	lastEOF := int64(totalSize - 1)
-	for _, u := range units {
-		if u.End < 0 || u.Start > lastEOF {
-			continue
-		}
-		if u.Start < 0 {
-			u.Start = 0
-		}
-		if u.End > lastEOF {
-			u.End = lastEOF
-		}
-		if u.End < u.Start {
-			continue
-		}
-		sanitized = append(sanitized, u)
-	}
-	if len(sanitized) == 0 {
-		return nil
-	}
-
-	// Merge overlapping/adjacent ranges.
-	merged := make([]Range, 0, len(sanitized)+1)
-	cur := sanitized[0]
-	for i := 1; i < len(sanitized); i++ {
-		u := sanitized[i]
-		if u.Start <= cur.End+1 {
-			if u.End > cur.End {
-				cur.End = u.End
-			}
-			continue
-		}
-		merged = append(merged, cur)
-		cur = u
-	}
-	merged = append(merged, cur)
-
-	// Fill any gaps so we still cover the whole file.
-	filled := make([]Range, 0, len(merged)+2)
-	pos := int64(0)
-	for _, u := range merged {
-		if pos < u.Start {
-			filled = append(filled, Range{Start: pos, End: u.Start - 1})
-		}
-		filled = append(filled, u)
-		pos = u.End + 1
-	}
-	if pos <= lastEOF {
-		filled = append(filled, Range{Start: pos, End: lastEOF})
-	}
-
-	// Group units into chunks without splitting any unit.
-	chunks := make([]*Chunk, 0, (totalSize+targetChunkSize-1)/targetChunkSize)
-	var curStart, curEnd int64
-	curStart = filled[0].Start
-	curEnd = filled[0].End
-	for i := 1; i < len(filled); i++ {
-		u := filled[i]
-		// If adding this unit would exceed the target, flush current chunk.
-		if curEnd-curStart+1+(u.End-u.Start+1) > int64(targetChunkSize) {
-			c := new(Chunk)
-			c.Start = uint64(curStart)
-			c.End = uint64(curEnd)
-			chunks = append(chunks, c)
-			curStart = u.Start
-			curEnd = u.End
-			continue
-		}
-		curEnd = u.End
-	}
-	// Flush last chunk.
-	last := new(Chunk)
-	last.Start = uint64(curStart)
-	last.End = uint64(curEnd)
-	chunks = append(chunks, last)
-
-	return chunks
-}
-
-// GetInfo probes the URL (cheaply) to determine:
+// GetInfo asks for the start of the file to determine:
 //   - total size (when available)
 //   - whether the server supports byte-range requests (RFC 7233)
+//   - the segment index (sidx) of a fragmented MP4, if there is one
 //
 // IMPORTANT: This method must NOT download the file to disk.
 // The actual download happens in Start() so progress reporting can run.
 func (d *Download) GetInfo() (*Info, error) {
+	info, head, err := d.probe(probeSize)
 
-	var (
-		err error
-		req *http.Request
-		res *http.Response
-	)
-
-	// Probe with a 1-byte range request. If the server supports ranges it should
-	// respond with 206 and Content-Range: bytes 0-0/<total>.
-	if req, err = NewRequest(d.ctx, "GET", d.URL, append(d.Header, GotHeader{"Range", "bytes=0-0"})); err != nil {
+	// Servers should cut a range to the size of the file, but some refuse it.
+	var status *statusError
+	if errors.As(err, &status) && status.code == http.StatusRequestedRangeNotSatisfiable {
+		info, head, err = d.probe(1)
+	}
+	if err != nil {
 		return &Info{}, err
 	}
-
-	if res, err = d.Client.Do(req); err != nil {
-		return &Info{}, err
+	if info.Rangeable {
+		info.SidxAll = d.findSidx(head, int64(info.Size))
 	}
-	defer res.Body.Close()
+	return info, nil
+}
 
-	if res.StatusCode >= 300 {
-		return &Info{}, fmt.Errorf("response status code is not ok: %d", res.StatusCode)
+// probe requests the first n bytes of the file, and returns them if the server
+// supports ranges.
+func (d *Download) probe(n int64) (info *Info, head []byte, err error) {
+	header := append(d.Header[:len(d.Header):len(d.Header)], GotHeader{"Range", fmt.Sprintf("bytes=0-%d", n-1)})
+
+	var res *http.Response
+	err = retry(d.ctx, probeTries, func() (bool, error) {
+		return false, d.do(d.ctx, d.URL, header, func(r *http.Response, body io.Reader) (err error) {
+			if res = r; res.StatusCode >= 300 {
+				return newStatusError("response status code is not ok:", res)
+			}
+			// Do NOT read the body otherwise: it is the whole file.
+			if res.StatusCode == http.StatusPartialContent {
+				head, err = io.ReadAll(io.LimitReader(body, n))
+			}
+			return err
+		})
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Capture Content-Disposition filename (non-trusted) if present.
 	d.unsafeName = res.Header.Get("content-disposition")
 
-	// Range supported.
-	if res.StatusCode == http.StatusPartialContent {
-		// Body should be tiny (1 byte). Only drain it when it's actually tiny,
-		// so a misbehaving server can't trick us into downloading a full file here.
-		if res.ContentLength > 0 && res.ContentLength <= 1024*1024 {
-			_, _ = io.Copy(io.Discard, res.Body)
-		}
-
-		cr := res.Header.Get("content-range")
-		if cr == "" {
-			return &Info{}, fmt.Errorf("expected content-range header on 206 response")
-		}
-		l := strings.Split(cr, "/")
-		if len(l) != 2 {
-			return &Info{}, fmt.Errorf("invalid content-range header: %s", cr)
-		}
-		length, perr := strconv.ParseUint(l[1], 10, 64)
-		if perr != nil {
-			return &Info{}, fmt.Errorf("invalid content-range total size: %s", cr)
-		}
-
-		info := &Info{Size: length, Rangeable: true}
-		// Best-effort sidx range extraction (does not affect errors).
-		d.tryFetchSidxRanges(d.ctx, info)
-		return info, nil
-	}
-
 	// Range not supported (server may ignore Range and respond 200).
-	// Do NOT read the body here (it could be the whole file). We'll download in Start().
-	var size uint64
-	if res.ContentLength > 0 {
-		size = uint64(res.ContentLength)
+	if res.StatusCode != http.StatusPartialContent {
+		info = &Info{}
+		if res.ContentLength > 0 {
+			info.Size = uint64(res.ContentLength)
+		}
+		return info, nil, nil
 	}
 
-	info := &Info{Size: size, Rangeable: false}
-	return info, nil
+	cr := res.Header.Get("content-range")
+	if cr == "" {
+		return nil, nil, fmt.Errorf("expected content-range header on 206 response")
+	}
+	l := strings.Split(cr, "/")
+	if len(l) != 2 {
+		return nil, nil, fmt.Errorf("invalid content-range header: %s", cr)
+	}
+	length, err := strconv.ParseUint(l[1], 10, 64)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid content-range total size: %s", cr)
+	}
+	return &Info{Size: length, Rangeable: true}, head, nil
 }
 
-// tryFetchSidxRanges is a best-effort probe that downloads a small prefix of the file and
-// attempts to extract all top-level sidx ranges. It never errors GetInfo().
-func (d *Download) tryFetchSidxRanges(ctx context.Context, info *Info) {
-	if info == nil || !info.Rangeable || info.Size == 0 {
-		return
-	}
-
-	// Many fragmented MP4/DASH files place sidx near the start. We only fetch a small prefix
-	// to keep GetInfo() cheap.
-	const probeMax = 4 * 1024 * 1024 // 4 MiB
-	end := int64(probeMax - 1)
-	if info.Size > 0 {
-		last := int64(info.Size - 1)
-		if end > last {
-			end = last
+// findSidx returns the segment indexes in front of the first fragment, given the
+// start of the file. It skips from box to box, so it needs little of the file. It
+// never errors GetInfo().
+func (d *Download) findSidx(head []byte, size int64) []*SidxRanges {
+	var (
+		found []*SidxRanges
+		base  int64 // where head is in the file
+	)
+	fetch := func(from, n int64) bool {
+		if n > size-from {
+			n = size - from
 		}
-	}
-	if end < 0 {
-		return
-	}
-
-	req, err := NewRequest(ctx, "GET", d.URL, append(d.Header, GotHeader{"Range", fmt.Sprintf("bytes=0-%d", end)}))
-	if err != nil {
-		return
+		var b bytes.Buffer
+		err := d.transfer(d.ctx, d.URL, &Chunk{Start: uint64(from), End: uint64(from + n - 1)}, &b)
+		head, base = b.Bytes(), from
+		return err == nil
 	}
 
-	res, err := d.Client.Do(req)
-	if err != nil {
-		return
+	for at, boxes := int64(0), 0; size-at >= 8 && boxes < 64; boxes++ {
+		// 16 bytes is the longest box header.
+		if end := base + int64(len(head)); at+16 > end && end < size && !fetch(at, probeSize) {
+			break
+		}
+		hdr, typ, n, err := readBoxHeader(bytes.NewReader(head[at-base:]))
+		if err != nil || boxes == 0 && !isLeadingBox(typ) || typ == "moof" || typ == "mdat" ||
+			n < int64(len(hdr)) || n > size-at {
+			break
+		}
+		if typ == "sidx" {
+			if n > maxSidxSize || at+n > base+int64(len(head)) && !fetch(at, max(n, probeSize)) {
+				break
+			}
+			sidx, err := FromReadSeekerAll(bytes.NewReader(head[at-base:][:n]))
+			if err != nil {
+				break
+			}
+			for _, r := range sidx {
+				r.Init.End += at
+				for i := range r.Segments {
+					r.Segments[i].Start += at
+					r.Segments[i].End += at
+				}
+				found = append(found, r)
+			}
+		}
+		at += n
 	}
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusPartialContent {
-		return
-	}
-
-	// Look at the first box before reading on, so files that aren't MP4 don't pay
-	// for the whole probe. Closing the body early drops the rest.
-	hdr := make([]byte, 8)
-	if _, err := io.ReadFull(res.Body, hdr); err != nil {
-		return
-	}
-	if !isLeadingBox(string(hdr[4:8])) {
-		return
-	}
-
-	rest, err := io.ReadAll(io.LimitReader(res.Body, end+1-int64(len(hdr))))
-	if err != nil {
-		return
-	}
-	buf := append(hdr, rest...)
-
-	// Parse sidx from the probe buffer (must be seekable).
-	sidxAll, err := FromReadSeekerAll(bytes.NewReader(buf))
-	if err != nil || len(sidxAll) == 0 {
-		return
-	}
-
-	info.SidxAll = sidxAll
+	return found
 }
 
 // Init set defaults and split file into chunks and gets Info,
@@ -341,6 +243,11 @@ func (d *Download) Init() (err error) {
 		d.ctx = context.Background()
 	}
 
+	// Set concurrency default.
+	if d.Concurrency == 0 {
+		d.Concurrency = getDefaultConcurrency()
+	}
+
 	// Reset progress counters in case Download is reused.
 	atomic.StoreUint64(&d.size, 0)
 	atomic.StoreUint64(&d.lastSize, 0)
@@ -352,10 +259,15 @@ func (d *Download) Init() (err error) {
 		}
 	}
 	if len(d.segments) > 0 {
-		// The total size stays unknown: asking for it takes a request for each part.
+		// The total size is only known if all parts are byte ranges. Asking for it
+		// would take a request for each part.
+		size, all := segmentsSize(d.segments)
 		d.info = &Info{}
-		if d.Concurrency == 0 {
-			d.Concurrency = getDefaultConcurrency()
+		if all {
+			d.info.Size = size
+		}
+		if d.ChunkSize == 0 {
+			d.ChunkSize = d.defaultChunkSize(size)
 		}
 		return nil
 	}
@@ -370,14 +282,9 @@ func (d *Download) Init() (err error) {
 		return nil
 	}
 
-	// Set concurrency default.
-	if d.Concurrency == 0 {
-		d.Concurrency = getDefaultConcurrency()
-	}
-
 	// Set default chunk size
 	if d.ChunkSize == 0 {
-		d.ChunkSize = getDefaultChunkSize(d.info.Size, d.MinChunkSize, d.MaxChunkSize, uint64(d.Concurrency))
+		d.ChunkSize = d.defaultChunkSize(d.info.Size)
 	}
 
 	// If user provided a chunk size bigger than (or equal to) the file,
@@ -386,11 +293,9 @@ func (d *Download) Init() (err error) {
 		d.ChunkSize = d.info.Size
 	}
 
-	// If we have sidx-derived segment ranges, prefer chunk boundaries that never
-	// split any init/media segment.
-	if aligned := makeAlignedChunks(d.info.Size, d.ChunkSize, d.info.SidxAll); len(aligned) > 0 {
-		d.chunks = aligned
-		return nil
+	// Files too small to split, and empty ones.
+	if d.ChunkSize == 0 {
+		d.ChunkSize = 1
 	}
 
 	chunksLen := (d.info.Size + d.ChunkSize - 1) / d.ChunkSize
@@ -420,14 +325,9 @@ func (d *Download) Init() (err error) {
 // Start downloads the file chunks, and merges them.
 // Must be called only after init
 func (d *Download) Start() (err error) {
-	if len(d.segments) > 0 {
+	if len(d.segments) > 0 || len(d.Keys) > 0 {
 		_, _, err := d.DownloadPartsIntoFinalDir(d.ctx)
 		return err
-	}
-
-	// Single-stream download fallback.
-	if d.info.Rangeable == false {
-		return d.downloadSingle(d.ctx)
 	}
 
 	filePath := d.Path()
@@ -439,7 +339,23 @@ func (d *Download) Start() (err error) {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() {
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+		// An unfinished file has its full size already, so it would pass for a
+		// complete one. Leave devices like /dev/null alone.
+		if err != nil {
+			if st, statErr := os.Lstat(filePath); statErr == nil && st.Mode().IsRegular() {
+				_ = os.Remove(filePath)
+			}
+		}
+	}()
+
+	// Single-stream download fallback.
+	if !d.info.Rangeable {
+		return d.transfer(d.ctx, d.URL, nil, io.MultiWriter(file, d))
+	}
 
 	// Allocate the file completely so that we can write concurrently.
 	if err := file.Truncate(int64(d.TotalSize())); err != nil {
@@ -449,17 +365,9 @@ func (d *Download) Start() (err error) {
 	ctx, cancel := context.WithCancel(d.ctx)
 	defer cancel()
 
-	// Download chunks.
-	errs := make(chan error, 1)
-	go d.dl(ctx, cancel, file, errs)
-
-	select {
-	case err = <-errs:
-	case <-d.ctx.Done():
-		err = d.ctx.Err()
-	}
-
-	return err
+	return d.forEach(ctx, cancel, len(d.chunks), func(i int) error {
+		return d.DownloadChunk(ctx, d.chunks[i], &OffsetWriter{file, int64(d.chunks[i].Start)})
+	})
 }
 
 // StartToTempParts downloads to a temp directory as:
@@ -479,11 +387,6 @@ func (d *Download) StartToTempParts(ctx context.Context) (string, []string, erro
 		}
 	}
 
-	// For non-range servers, you can't chunk-dump; fall back or error.
-	if d.info != nil && d.info.Rangeable == false && len(d.segments) == 0 {
-		return "", nil, fmt.Errorf("server does not support ranges; cannot dump parts")
-	}
-
 	return d.DownloadPartsIntoFinalDir(ctx)
 }
 
@@ -495,7 +398,7 @@ func (d *Download) RunProgress(fn ProgressFunc) {
 
 	// Set default interval.
 	if d.Interval == 0 {
-		d.Interval = uint64(150 / runtime.NumCPU())
+		d.Interval = uint64(150/runtime.NumCPU()) + 1
 	}
 
 	ticker := time.NewTicker(time.Duration(d.Interval) * time.Millisecond)
@@ -508,6 +411,9 @@ func (d *Download) RunProgress(fn ProgressFunc) {
 	for {
 		select {
 		case <-d.ctx.Done():
+			return
+
+		case <-d.progressStop:
 			return
 
 		case <-ticker.C:
@@ -571,38 +477,43 @@ func (d *Download) IsRangeable() bool {
 	return d.info.Rangeable
 }
 
-// Download chunks
-func (d *Download) dl(ctx context.Context, cancel context.CancelFunc, dest io.WriterAt, errC chan error) {
+// forEach calls fn with 0 to n-1, as many at a time as Concurrency allows. The
+// first error calls cancel, and is returned once all calls have ended.
+func (d *Download) forEach(ctx context.Context, cancel context.CancelFunc, n int, fn func(i int) error) error {
 	var (
-		wg   sync.WaitGroup
-		max  = make(chan struct{}, d.Concurrency)
-		once sync.Once
+		wg       sync.WaitGroup
+		sem      = make(chan struct{}, d.Concurrency)
+		once     sync.Once
+		firstErr error
 	)
 
-	for i := 0; i < len(d.chunks); i++ {
-		max <- struct{}{}
+	for i := 0; i < n; i++ {
+		sem <- struct{}{}
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 
 		go func(i int) {
 			defer wg.Done()
-			defer func() { <-max }()
+			defer func() { <-sem }()
 
-			if err := d.DownloadChunk(ctx,
-				d.chunks[i],
-				&OffsetWriter{dest, int64(d.chunks[i].Start)},
-			); err != nil {
+			if err := fn(i); err != nil {
 				once.Do(func() {
-					// Stop the rest of the chunk requests ASAP.
+					firstErr = err
+					// Stop the rest of the requests ASAP.
 					cancel()
-					errC <- err
 				})
-				return
 			}
 		}(i)
 	}
 
 	wg.Wait()
-	once.Do(func() { errC <- nil })
+
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 // Return constant path which will not change once the download starts
@@ -639,107 +550,7 @@ func (d *Download) addProgress(n int) {
 
 // DownloadChunk downloads a file chunk.
 func (d *Download) DownloadChunk(ctx context.Context, c *Chunk, dest io.Writer) error {
-	return d.downloadRange(ctx, d.URL, c, dest)
-}
-
-func (d *Download) downloadRange(ctx context.Context, URL string, c *Chunk, dest io.Writer) error {
-
-	var (
-		err error
-		req *http.Request
-		res *http.Response
-	)
-
-	if req, err = NewRequest(ctx, "GET", URL, d.Header); err != nil {
-		return err
-	}
-
-	contentRange := fmt.Sprintf("bytes=%d-%d", c.Start, c.End)
-	req.Header.Set("Range", contentRange)
-
-	if res, err = d.Client.Do(req); err != nil {
-		//logWarn("GET %s (Range %s) failed: %v", d.URL, contentRange, err)
-		return err
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusPartialContent {
-		return fmt.Errorf("expected 206 Partial Content, got %d", res.StatusCode)
-	}
-
-	// Verify the length
-	expectedLen := int64(c.End - c.Start + 1)
-	if res.ContentLength != -1 && res.ContentLength != expectedLen {
-		return fmt.Errorf(
-			"Range request returned invalid Content-Length: %d however the range was: %s",
-			res.ContentLength, contentRange,
-		)
-	}
-
-	buf := copyBufPool.Get().([]byte)
-	defer copyBufPool.Put(buf)
-
-	// Copy exactly the requested number of bytes. This protects us against a server
-	// that (incorrectly) sends more data than the requested range.
-	limited := io.LimitReader(res.Body, expectedLen)
-
-	// Count progress by also writing the bytes into d (which only increments the counter).
-	n, err := io.CopyBuffer(io.MultiWriter(dest, d), limited, buf)
-	if err != nil {
-		return err
-	}
-	if n != expectedLen {
-		return fmt.Errorf("range request returned %d bytes, expected %d", n, expectedLen)
-	}
-
-	return nil
-
-}
-
-func (d *Download) downloadSingle(ctx context.Context) error {
-	filePath := d.Path()
-	if err := os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
-		return err
-	}
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	if d.Keys != nil {
-		return fmt.Errorf("Implement decryption of parts")
-	}
-	if err := d.downloadWhole(ctx, d.URL, file); err != nil {
-		logWarn("GET %s failed: %v", d.URL, err)
-		return err
-	}
-	return nil
-}
-
-// downloadWhole downloads all of URL with a single request.
-func (d *Download) downloadWhole(ctx context.Context, URL string, dest io.Writer) error {
-	req, err := NewRequest(ctx, "GET", URL, d.Header)
-	if err != nil {
-		return err
-	}
-
-	res, err := d.Client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode >= 300 {
-		return fmt.Errorf("response status code is not ok: %d", res.StatusCode)
-	}
-
-	buf := copyBufPool.Get().([]byte)
-	defer copyBufPool.Put(buf)
-
-	_, err = io.CopyBuffer(io.MultiWriter(dest, d), res.Body, buf)
-	return err
+	return d.transfer(ctx, d.URL, c, io.MultiWriter(dest, d)) // d counts the bytes
 }
 
 // NewDownload returns new *Download with context.
@@ -767,6 +578,14 @@ func getDefaultConcurrency() uint {
 	}
 
 	return c
+}
+
+func (d *Download) defaultChunkSize(totalSize uint64) uint64 {
+	limit := d.MaxChunkSize
+	if limit == 0 {
+		limit = max(defaultMaxChunkSize, d.MinChunkSize)
+	}
+	return getDefaultChunkSize(totalSize, d.MinChunkSize, limit, uint64(d.Concurrency)*chunksPerConnection)
 }
 
 func getDefaultChunkSize(totalSize, min, max, concurrency uint64) uint64 {

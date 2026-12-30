@@ -3,9 +3,9 @@ package got
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"sync"
 )
 
 // part is one piece of the remote file and the local file it is saved to.
@@ -38,8 +38,8 @@ func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []str
 		}
 	}
 
-	// We can only split a file ourselves when rangeable.
-	if !d.info.Rangeable && len(d.segments) == 0 {
+	// Keeping the parts makes no sense when there can be only one.
+	if !d.info.Rangeable && len(d.segments) == 0 && len(d.Keys) == 0 {
 		return "", nil, fmt.Errorf("server does not support ranges; cannot download parts")
 	}
 
@@ -92,46 +92,18 @@ func (d *Download) DownloadPartsIntoFinalDir(ctx context.Context) (string, []str
 // which it returns. If ready is set, ready[i] is closed once part i is complete;
 // it is never closed for a part that failed.
 func (d *Download) downloadParts(ctx context.Context, cancel context.CancelFunc, parts []part, ready []chan struct{}) error {
-	var (
-		wg       sync.WaitGroup
-		sem      = make(chan struct{}, d.Concurrency)
-		once     sync.Once
-		firstErr error
-	)
-
-	for i := range parts {
-		sem <- struct{}{}
-		if ctx.Err() != nil {
-			break
+	return d.forEach(ctx, cancel, len(parts), func(i int) error {
+		if err := d.downloadPart(ctx, parts[i]); err != nil {
+			if len(d.segments) > 0 {
+				err = fmt.Errorf("part %d of %d, %s: %w", i+1, len(parts), parts[i].url, err)
+			}
+			return err
 		}
-		wg.Add(1)
-
-		go func(i int) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			if err := d.downloadPart(ctx, parts[i]); err != nil {
-				if len(d.segments) > 0 {
-					err = fmt.Errorf("part %d of %d, %s: %w", i+1, len(parts), parts[i].url, err)
-				}
-				once.Do(func() {
-					firstErr = err
-					cancel()
-				})
-				return
-			}
-			if ready != nil {
-				close(ready[i])
-			}
-		}(i)
-	}
-
-	wg.Wait()
-
-	if firstErr != nil {
-		return firstErr
-	}
-	return ctx.Err()
+		if ready != nil {
+			close(ready[i])
+		}
+		return nil
+	})
 }
 
 func (d *Download) downloadPart(ctx context.Context, p part) error {
@@ -139,12 +111,11 @@ func (d *Download) downloadPart(ctx context.Context, p part) error {
 	if err != nil {
 		return err
 	}
-	if p.whole {
-		err = d.downloadWhole(ctx, p.url, f)
-	} else {
-		err = d.downloadRange(ctx, p.url, &Chunk{Start: uint64(p.r.Start), End: uint64(p.r.End)}, f)
+	var c *Chunk
+	if !p.whole {
+		c = &Chunk{Start: uint64(p.r.Start), End: uint64(p.r.End)}
 	}
-	if err != nil {
+	if err := d.transfer(ctx, p.url, c, io.MultiWriter(f, d)); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -155,32 +126,51 @@ func (d *Download) downloadPart(ctx context.Context, p part) error {
 func (d *Download) buildPartsPlan(tmpDir string) []part {
 	// The file already comes in parts.
 	if len(d.segments) > 0 {
-		parts := make([]part, len(d.segments))
-		for i, s := range d.segments {
-			parts[i] = part{url: s.URL, whole: s.Range == nil, path: partPath(tmpDir, i, len(parts))}
-			if s.Range != nil {
-				parts[i].r = *s.Range
+		var parts []part
+		for _, s := range d.segments {
+			if s.Range == nil {
+				parts = append(parts, part{url: s.URL, whole: true})
+				continue
 			}
+			// Ranges that follow each other don't need a request each.
+			if n := len(parts); n > 0 {
+				p := &parts[n-1]
+				if !p.whole && p.url == s.URL && p.r.End+1 == s.Range.Start && s.Range.End-p.r.Start < int64(d.ChunkSize) {
+					p.r.End = s.Range.End
+					continue
+				}
+			}
+			parts = append(parts, part{url: s.URL, r: *s.Range})
+		}
+		for i := range parts {
+			parts[i].path = partPath(tmpDir, i, len(parts))
 		}
 		return parts
 	}
 
-	// Prefer sidx init+segments if present.
-	if len(d.info.SidxAll) > 0 && d.info.SidxAll[0] != nil {
+	if !d.info.Rangeable {
+		return []part{{url: d.URL, whole: true, path: partPath(tmpDir, 0, 1)}}
+	}
+
+	// Prefer sidx init+segments if present, for parts that are kept.
+	if len(d.Keys) == 0 && len(d.info.SidxAll) > 0 && d.info.SidxAll[0] != nil {
 		sidx := d.info.SidxAll[0]
 
-		parts := make([]part, 0, 1+len(sidx.Segments))
-		parts = append(parts, part{url: d.URL, r: sidx.Init, path: filepath.Join(tmpDir, "_init.mp4")})
-		for i, seg := range sidx.Segments {
-			parts = append(parts, part{url: d.URL, r: seg, path: partPath(tmpDir, i, len(sidx.Segments)+1)})
+		ranges := append([]Range(nil), sidx.Segments...)
+		// The index may not cover the end of the file, or only the first segment if
+		// each one has its own.
+		next := sidx.Init.End + 1
+		if len(ranges) > 0 {
+			next = ranges[len(ranges)-1].End + 1
 		}
-		// The index may not cover the end of the file.
-		if next := parts[len(parts)-1].r.End + 1; next < int64(d.info.Size) {
-			parts = append(parts, part{
-				url:  d.URL,
-				r:    Range{Start: next, End: int64(d.info.Size) - 1},
-				path: partPath(tmpDir, len(sidx.Segments), len(sidx.Segments)+1),
-			})
+		for size := int64(d.info.Size); next < size; next += int64(d.ChunkSize) {
+			ranges = append(ranges, Range{Start: next, End: min(next+int64(d.ChunkSize), size) - 1})
+		}
+
+		parts := make([]part, 0, 1+len(ranges))
+		parts = append(parts, part{url: d.URL, r: sidx.Init, path: filepath.Join(tmpDir, "_init.mp4")})
+		for i, r := range ranges {
+			parts = append(parts, part{url: d.URL, r: r, path: partPath(tmpDir, i, len(ranges))})
 		}
 		return parts
 	}

@@ -49,8 +49,8 @@ var DefaultClient = &http.Client{
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
 
-		// Optional but often helpful for download tools:
-		ForceAttemptHTTP2: true,
+		// Over HTTP/2 all chunks would share one connection, and its speed.
+		ForceAttemptHTTP2: false,
 	},
 }
 
@@ -92,16 +92,27 @@ func (g Got) Do(dl *Download) error {
 		return err
 	}
 
-	if g.ProgressFunc != nil {
-
-		defer func() {
-			dl.StopProgress = true
-		}()
-
-		go dl.RunProgress(g.ProgressFunc)
-	}
+	defer g.startProgress(dl)()
 
 	return dl.Start()
+}
+
+// startProgress runs ProgressFunc, if set, until the returned function is called.
+// That one waits for the last update.
+func (g Got) startProgress(dl *Download) (stop func()) {
+	if g.ProgressFunc == nil {
+		return func() {}
+	}
+	dl.progressStop = make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dl.RunProgress(g.ProgressFunc)
+	}()
+	return func() {
+		close(dl.progressStop)
+		<-done
+	}
 }
 
 func (g Got) DoParts(dl *Download) (string, []string, error) {
@@ -114,10 +125,8 @@ func (g Got) DoParts(dl *Download) (string, []string, error) {
 	if err := dl.Init(); err != nil {
 		return "", nil, err
 	}
-	if g.ProgressFunc != nil {
-		defer func() { dl.StopProgress = true }()
-		go dl.RunProgress(g.ProgressFunc)
-	}
+	defer g.startProgress(dl)()
+
 	return dl.DownloadPartsIntoFinalDir(dl.ctx)
 }
 
