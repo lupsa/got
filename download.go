@@ -512,7 +512,7 @@ func (d *Download) forEach(ctx context.Context, cancel context.CancelFunc, n int
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d.tune(tuneCtx, s)
+			s.tune(func() (float64, bool) { return d.measureSpeed(tuneCtx) })
 		}()
 	}
 

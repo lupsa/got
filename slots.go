@@ -135,28 +135,9 @@ func slotsOf(ctx context.Context) *slots {
 	return s
 }
 
-// tune looks for the best number of connections until ctx ends: it opens more as
-// long as that makes the download faster.
-func (d *Download) tune(ctx context.Context, s *slots) {
-	wait := func(t time.Duration) bool {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(t):
-			return true
-		}
-	}
-	speed := func() (perSecond float64, ok bool) {
-		if !wait(tuneSettle) {
-			return 0, false
-		}
-		start, size := time.Now(), d.Size()
-		if !wait(tuneWindow) {
-			return 0, false
-		}
-		return float64(d.Size()-size) / time.Since(start).Seconds(), true
-	}
-
+// tune looks for the best number of connections: it opens more as long as that makes
+// the download faster. speed measures that, and returns false once it has ended.
+func (s *slots) tune(speed func() (perSecond float64, ok bool)) {
 	before, ok := speed()
 	for ok {
 		var old int
@@ -171,4 +152,25 @@ func (d *Download) tune(ctx context.Context, s *slots) {
 		logDebug("More connections are faster", "before", old, "speed", after)
 		before = after
 	}
+}
+
+// measureSpeed returns the speed of the next moments, once new connections have got
+// going, or false if ctx ends.
+func (d *Download) measureSpeed(ctx context.Context) (perSecond float64, ok bool) {
+	wait := func(t time.Duration) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(t):
+			return true
+		}
+	}
+	if !wait(tuneSettle) {
+		return 0, false
+	}
+	start, size := time.Now(), d.Size()
+	if !wait(tuneWindow) {
+		return 0, false
+	}
+	return float64(d.Size()-size) / time.Since(start).Seconds(), true
 }

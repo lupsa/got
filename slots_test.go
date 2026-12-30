@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -46,7 +47,8 @@ func TestSlots_TooManyRequests(t *testing.T) {
 				if got, _ := os.ReadFile(dl.Dest); string(got) != string(data) {
 					t.Error("wrong content")
 				}
-				if refused == 0 || refused > served {
+				// If a connection is cut, net/http tries again by itself, any number of times.
+				if refused == 0 || refused > served && name != "reset" {
 					t.Errorf("%d requests were refused, %d served", refused, served)
 				}
 			})
@@ -107,41 +109,62 @@ func TestSlots(t *testing.T) {
 	}
 }
 
-// The simulated network gives each connection the same speed, up to a total.
+// The network gives each connection the same speed, up to a total.
 func TestTune(t *testing.T) {
-	defer func(a, b time.Duration) { tuneSettle, tuneWindow = a, b }(tuneSettle, tuneWindow)
-	tuneSettle, tuneWindow = 10*time.Millisecond, 60*time.Millisecond
-
-	for name, tc := range map[string]struct{ total, min, max int }{
-		"more is faster":         {1000, 64, 64},
-		"no more than 8 count":   {8, 8, 8},
-		"up to about 20 is more": {20, 16, 32},
+	for name, tc := range map[string]struct{ start, max, total, want int }{
+		"more is faster":          {8, 64, 1000, 64},
+		"up to the maximum":       {8, 20, 1000, 20},
+		"no more than 8 count":    {8, 64, 8, 8},
+		"20 count":                {8, 64, 20, 32}, // 16 are slower than that
+		"too many to start with":  {24, 64, 5, 24},
+		"nobody waits for a slot": {8, 64, 0, 8},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := newSlots(8, 64)
-			s.waiting = 1000
-			ctx, cancel := context.WithCancel(context.Background())
-			d, total := &Download{}, tc.total
-			done := make(chan struct{})
-			defer func() { cancel(); <-done }()
-			go func() {
-				defer close(done)
-				last := time.Now()
-				for ctx.Err() == nil {
-					time.Sleep(time.Millisecond)
-					now := time.Now()
-					s.mu.Lock()
-					connections := min(s.limit, total)
-					s.mu.Unlock()
-					d.addProgress(int(now.Sub(last).Microseconds()) * connections)
-					last = now
-				}
-			}()
-			d.tune(ctx, s)
-			if s.limit < tc.min || s.limit > tc.max {
-				t.Errorf("ended with %d connections", s.limit)
+			s := newSlots(tc.start, tc.max)
+			if tc.total > 0 {
+				s.waiting = 1000
+			}
+			s.tune(func() (float64, bool) { return float64(min(s.limit, tc.total)), true })
+			if s.limit != tc.want {
+				t.Errorf("ended with %d connections, want %d", s.limit, tc.want)
 			}
 		})
+	}
+
+	t.Run("not after a refusal", func(t *testing.T) {
+		s := newSlots(8, 64)
+		s.waiting, s.used = 1000, 8
+		s.refused()
+		s.tune(func() (float64, bool) { return float64(s.limit), true })
+		if s.limit != 7 {
+			t.Errorf("ended with %d connections", s.limit)
+		}
+	})
+
+	t.Run("until the download ends", func(t *testing.T) {
+		s := newSlots(8, 64)
+		s.waiting = 1000
+		n := 0
+		s.tune(func() (float64, bool) { n++; return float64(s.limit), n < 3 })
+		if s.limit != 32 {
+			t.Errorf("ended with %d connections", s.limit)
+		}
+	})
+}
+
+func TestMeasureSpeed(t *testing.T) {
+	defer func(a, b time.Duration) { tuneSettle, tuneWindow = a, b }(tuneSettle, tuneWindow)
+	tuneSettle, tuneWindow = 0, 50*time.Millisecond
+	d := &Download{}
+	time.AfterFunc(10*time.Millisecond, func() { d.addProgress(1000) })
+	if got, ok := d.measureSpeed(context.Background()); !ok || got > 20_000 {
+		t.Errorf("1000 bytes in 50 ms are not %v per second, %v", got, ok)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tuneWindow = time.Hour
+	if _, ok := d.measureSpeed(ctx); ok {
+		t.Error("it goes on after the end")
 	}
 }
 
@@ -172,9 +195,11 @@ func proxyServer(t *testing.T, addr string, answer func(r *http.Request) int) st
 
 func TestProxy(t *testing.T) {
 	data := patterned(500_000)
-	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "x", time.Time{}, strings.NewReader(string(data)))
 	}))
+	origin.Config.ErrorLog = log.New(io.Discard, "", 0) // connections that end early
+	origin.StartTLS()
 	defer origin.Close()
 	addr := origin.Listener.Addr().String()
 
